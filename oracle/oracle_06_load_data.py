@@ -266,7 +266,7 @@ def load_single_file(job, worker_id, region=AWS_REGION, dry_run=False, max_rejec
 
         use_fast = False
         if fast_bulk:
-            why = fast_bulk_blockers(meta, header_cols, is_table_empty(schema, table))
+            why = fast_bulk_blockers(meta, header_cols)
             use_fast = not why
             if why:
                 logger.warning(f"[Worker {worker_id}] --fast-bulk skipped for {schema}.{table} - using the staged load: {'; '.join(why)}")
@@ -676,7 +676,8 @@ if __name__ == "__main__":
     parser.add_argument("--max-rejects", type=int, default=DEFAULT_MAX_REJECTS,
                         help=f"Fail (and roll back) a file when this many rows are rejected (default {DEFAULT_MAX_REJECTS} = never; only technical errors fail a file)")
     parser.add_argument("--fast-bulk", action="store_true",
-                        help="Direct COPY for an empty table without constraints (fastest first load; one bad row fails the file)")
+                        help="Direct COPY (no staging) for BARE tables - no keys, foreign keys, CHECK, indexes or triggers; the table may already hold "
+                             "rows (part files). One bad row fails the file. Other tables use the staged load")
     parser.add_argument("--chunk-rows", type=int, default=DEFAULT_CHUNK_ROWS,
                         help=f"Staged loads of big files run in chunks of this many rows inside the one transaction, so temp "
                              f"storage holds one chunk instead of the whole file (default {DEFAULT_CHUNK_ROWS:,}; 0 = never chunk)")

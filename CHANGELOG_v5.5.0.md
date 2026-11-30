@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.5.0] - 2026-11-30
+
+### Changed
+- **`--fast-bulk` (Oracle Step 06) now works for tables loaded from several part files.** Part files of one table (`BROKERACCOUNTDETAIL_202345.csv.gz`, `_202350`, ...) used to take the fast path only for the first file; the "table is not empty" rule sent every later file to the slower staged load. That rule is gone: a table that already holds rows can take the direct COPY.
+- **Only a BARE table qualifies.** The staged load is used when the table has ANY of: a primary key or unique constraint, a foreign key, a CHECK constraint, ANY index (unique or not, partial, expression, valid or invalid - including indexes on the child partitions of a partitioned table), ANY user trigger (not internal ones, enabled or disabled), or when the file carries a `GENERATED ALWAYS` identity column. NOT NULL columns (COPY enforces them; a NULL fails the file, which rolls back and can be retried), identity `BY DEFAULT` and serial defaults do not block.
+- **The warning names the object** that forced the staged path, e.g. `--fast-bulk skipped for bss01001.t - using the staged load: table has index idx_x`, `... table has trigger trg_t (disabled)`, `... table has index idx_child on t1 (partition)`. A non-empty bare table no longer produces the old "table is not empty" warning.
+- Reported rows of a fast-bulk file are the rows copied by that file (`COPY n`), never a table count. Parallel workers can copy into the same table at the same time. The staged path is unchanged.
+- `load_table_meta` also returns `indexes` (all indexes, partitions included) and `all_triggers` (all non-internal triggers, with enabled state) and `table`; the existing `keys`, `checks`, `fks` and `triggers` fields are unchanged. `fast_bulk_blockers(meta, header_cols)` lost its `table_is_empty` argument.
+- Not added: the dry run does not report the load path per file (it makes no database calls by design).
+
+---
+
 ## [5.4.2] - 2026-11-25
 
 ### Fixed
@@ -83,7 +95,7 @@ Oracle Step 06 robust load release. The VSAM track is unchanged apart from the s
 ### Changed
 - `oracle_06_load_data.load_single_file` returns a `LoadOutcome` (status, rows, seconds, error + counts).
 - Staging temp tables live on instance-local storage, so size ~ file size; use `--fast-bulk` for very large initial loads.
-- Version 5.3.0; changelog renamed `CHANGELOG_v5.4.2.md`.
+- Version 5.3.0; changelog renamed `CHANGELOG_v5.5.0.md`.
 
 ---
 

@@ -43,7 +43,11 @@ def ensure_reject_table():
 # Catalog metadata of a target table
 # -----------------------------------------------------------------------------
 def load_table_meta(schema, table):
-    """Columns, unique keys, CHECK / FK constraints and enabled user triggers of schema.table."""
+    """
+    Columns, unique keys, CHECK / FK constraints and enabled user triggers of schema.table (used by the staged
+    path), plus ALL indexes and ALL non-internal triggers (`indexes`, `all_triggers`; for a partitioned table they
+    include those of every partition) which decide whether the table is "bare" enough for --fast-bulk.
+    """
     reg = f"to_regclass({lit(q(schema) + '.' + q(table))})"
     cols = query_db_dicts(
         f"SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull AS notnull, "
@@ -69,8 +73,20 @@ def load_table_meta(schema, table):
         f"FROM pg_constraint WHERE conrelid = {reg} AND contype = 'f' ORDER BY conname")
     triggers = query_db_dicts(
         f"SELECT tgname AS name FROM pg_trigger WHERE tgrelid = {reg} AND NOT tgisinternal AND tgenabled = 'O' ORDER BY tgname")
+    tree = f"SELECT {reg}::oid UNION SELECT relid FROM pg_partition_tree({reg})"     # the table + all its partitions (if any)
+    indexes = query_db_dicts(
+        f"SELECT ic.relname AS name, c.relname AS on_table, i.indisprimary AS pk, i.indisunique AS uniq, "
+        f"i.indisvalid AS valid, i.indpred IS NOT NULL AS partial, i.indexprs IS NOT NULL AS expr, "
+        f"EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid AND k.contype IN ('p', 'u')) AS by_constraint "
+        f"FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_class c ON c.oid = i.indrelid "
+        f"WHERE i.indrelid IN ({tree}) ORDER BY i.indisprimary DESC, i.indisunique DESC, c.relname, ic.relname")
+    all_triggers = query_db_dicts(
+        f"SELECT t.tgname AS name, c.relname AS on_table, t.tgenabled AS enabled FROM pg_trigger t "
+        f"JOIN pg_class c ON c.oid = t.tgrelid WHERE NOT t.tgisinternal AND t.tgrelid IN ({tree}) "
+        f"ORDER BY c.relname, t.tgname")
     flag = lambda v: str(v).strip().lower() in ("t", "true", "1")
     return {
+        "table": table,
         "columns": {c["name"]: {"type": c["type"], "notnull": flag(c["notnull"]), "hasdef": flag(c["hasdef"]),
                                 "identity": c["identity"], "generated": c["generated"]} for c in cols},
         "keys": [{"name": k["name"], "primary": flag(k["is_primary"]), "cols": k["cols"].split(",")} for k in keys if k["cols"]],
@@ -78,6 +94,10 @@ def load_table_meta(schema, table):
         "fks": [{"name": f["name"], "parent": f["parent"], "self_ref": flag(f["self_ref"]),
                  "cols": f["cols"].split(","), "parent_cols": f["parent_cols"].split(",")} for f in fks if f["cols"]],
         "triggers": [t["name"] for t in triggers],
+        "indexes": [{"name": i["name"], "table": i["on_table"], "primary": flag(i["pk"]), "unique": flag(i["uniq"]),
+                     "valid": flag(i["valid"]), "partial": flag(i["partial"]), "expr": flag(i["expr"]),
+                     "constraint": flag(i["by_constraint"])} for i in indexes],
+        "all_triggers": [{"name": t["name"], "table": t["on_table"], "enabled": t["enabled"] != "D"} for t in all_triggers],
     }
 
 
