@@ -35,11 +35,63 @@ from sweep_common import (
     ORACLE_INPUTS_DIR, ORACLE_OUTPUTS_DIR, ORACLE_REPORTS_DIR,
     VSAM_INPUTS_DIR, VSAM_OUTPUTS_DIR, VSAM_COPYBOOK_DIR, VSAM_REPORTS_DIR,
     PGHOST, PGPORT, PGDATABASE, PGUSER, has_db_auth, AWS_REGION, S3_BUCKET, ORACLE_S3_BUCKET, VSAM_S3_BUCKET,
-    DEFAULT_WORKERS, PSQL_BIN, check_postgres_version, get_logger, run_psql
+    DEFAULT_WORKERS, PSQL_BIN, check_postgres_version, format_size_actual, get_logger, lit, q, query_db_dicts, run_psql
 )
 import sweep_bg
 
 logger = get_logger("sweep_cli", to_file=False)
+
+
+# -----------------------------------------------------------------------------
+# cleanup-stage: remove leftover staging tables of big loads
+# -----------------------------------------------------------------------------
+def cmd_cleanup_stage(args):
+    """
+    Drops every table in the staging schema `sweep_stage`. Staging tables are created INSIDE the load's transaction, so a
+    table that is visible to this session was committed = it is a leftover (a load that is still running is not
+    visible yet). Returns 0 when nothing is left behind, 1 otherwise (--dry-run with leftovers, or tables that could
+    not be locked).
+    """
+    import re
+    from sweep_loadpipe import STAGE_SCHEMA
+    lock = str(args.lock_timeout).strip()
+    if not re.fullmatch(r"\d+(ms|s|min)?", lock):
+        print(f"Invalid --lock-timeout {lock!r}: use e.g. 500ms, 2s or 1min")
+        return 2
+    if not has_db_auth():
+        print("No database credentials: set PGPASSWORD in sweep.env, or use ~/.pgpass / PGSERVICE")
+        return 2
+    try:
+        if run_psql(f"SELECT to_regnamespace({lit(STAGE_SCHEMA)}) IS NOT NULL", tuples_only=True, unaligned=True).strip() not in ("t", "true"):
+            print(f"Schema {STAGE_SCHEMA} does not exist - nothing to clean up.")
+            return 0
+        tables = query_db_dicts(
+            f"SELECT c.relname AS name, pg_total_relation_size(c.oid) AS bytes FROM pg_class c "
+            f"WHERE c.relnamespace = {lit(STAGE_SCHEMA)}::regnamespace AND c.relkind IN ('r', 'p') ORDER BY c.relname")
+    except RuntimeError as e:
+        print(f"Cannot read the staging schema: {str(e).splitlines()[-1][:200]}")
+        return 2
+    if not tables:
+        print(f"Schema {STAGE_SCHEMA} holds no tables - nothing to clean up.")
+        return 0
+    total = sum(int(t["bytes"] or 0) for t in tables)
+    print(f"{len(tables)} staging table(s) in {STAGE_SCHEMA}, {format_size_actual(total / (1024 ** 2))} in total:")
+    for t in tables:
+        print(f"  {STAGE_SCHEMA}.{t['name']:<40} {format_size_actual(int(t['bytes'] or 0) / (1024 ** 2)):>10}")
+    if args.dry_run:
+        print("Dry run: nothing dropped.")
+        return 1
+    freed, skipped = 0, []
+    for t in tables:
+        try:
+            run_psql(f"SET lock_timeout = {lit(lock)};\nDROP TABLE IF EXISTS {q(STAGE_SCHEMA)}.{q(t['name'])};")
+            freed += int(t["bytes"] or 0)
+            print(f"  dropped {t['name']}")
+        except RuntimeError as e:
+            skipped.append(t["name"])
+            print(f"  SKIPPED {t['name']}: {str(e).splitlines()[-1][:120]}")
+    print(f"Freed {format_size_actual(freed / (1024 ** 2))}; {len(skipped)} table(s) skipped.")
+    return 1 if skipped else 0
 
 
 # -----------------------------------------------------------------------------
@@ -380,6 +432,8 @@ def handle_oracle(args):
         if getattr(args, "max_rejects", None) is not None: c.extend(["--max-rejects", str(args.max_rejects)])
         if getattr(args, "fast_bulk", False): c.append("--fast-bulk")
         if getattr(args, "chunk_rows", None) is not None: c.extend(["--chunk-rows", str(args.chunk_rows)])
+        if getattr(args, "staging", None): c.extend(["--staging", args.staging])
+        if getattr(args, "staging_min_mb", None) is not None: c.extend(["--staging-min-mb", str(args.staging_min_mb)])
         if getattr(args, "chunk_min_mb", None) is not None: c.extend(["--chunk-min-mb", str(args.chunk_min_mb)])
         if getattr(args, "trigger_mode", None): c.extend(["--trigger-mode", args.trigger_mode])
         run_or_bg("oracle_06_load_data", c, getattr(args, "bg", False))
@@ -458,6 +512,8 @@ def handle_vsam(args):
         if getattr(args, "dry_run", False): c.append("--dry-run")
         if getattr(args, "reload", False): c.append("--reload")
         if getattr(args, "max_rejects", None) is not None: c.extend(["--max-rejects", str(args.max_rejects)])
+        if getattr(args, "staging", None): c.extend(["--staging", args.staging])
+        if getattr(args, "staging_min_mb", None) is not None: c.extend(["--staging-min-mb", str(args.staging_min_mb)])
         run_or_bg("vsam_06_load_data", c, getattr(args, "bg", False))
 
     # Step 07: Validate
@@ -522,6 +578,11 @@ def main():
     p_all.add_argument("--force-truncate", action="store_true", help="Pass --force-truncate to the VSAM load step")
     p_all.add_argument("--tbl-col", choices=["headers", "copybook"], help="VSAM table column names: S3 file headers (default) or copybook column names")
     p_all.add_argument("--bg", action="store_true", help="Run full pipeline as detached background daemon")
+
+    # cleanup-stage
+    p_cs = subparsers.add_parser("cleanup-stage", help="Drop leftover staging tables (schema sweep_stage) of big loads")
+    p_cs.add_argument("--dry-run", action="store_true", help="List the leftover tables and their sizes without dropping them")
+    p_cs.add_argument("--lock-timeout", default="2s", help="Give up on a table that cannot be locked within this time (default 2s)")
 
     # Background operations
     subparsers.add_parser("status", help="Show live status of background migration jobs")
@@ -588,6 +649,8 @@ def main():
     o_load.add_argument("--reload", action="store_true", help="Force reloading/upserting files even if previously loaded")
     o_load.add_argument("--max-rejects", type=int, default=None, help="Fail a file when this many rows are rejected (default 0 = never fail; N = fail the file at N rejects)")
     o_load.add_argument("--fast-bulk", action="store_true", help="Direct COPY (no staging, no bad-row isolation) for bare tables: no keys, FK, CHECK, indexes or triggers; may already hold rows")
+    o_load.add_argument("--staging", choices=["auto", "cluster", "temp"], default=None, help="Where the big staging tables live: cluster (UNLOGGED tables in sweep_stage on the Aurora cluster volume), temp (local disk) or auto (cluster for files >= --staging-min-mb; default auto, env SWEEP_STAGING)")
+    o_load.add_argument("--staging-min-mb", type=float, default=None, help="auto staging: files at least this big (compressed MB) use cluster staging (default 256; env SWEEP_STAGING_MIN_MB)")
     o_load.add_argument("--chunk-rows", type=int, default=None, help="Rows per chunk for staged loads of big files (default 2,000,000; 0 = never chunk)")
     o_load.add_argument("--chunk-min-mb", type=float, default=None, help="Only files at least this big (compressed MB) are chunked (default 256)")
     o_load.add_argument("--trigger-mode", choices=["auto", "replica", "disable"], default=None, help="How triggers are switched off while loading")
@@ -646,6 +709,8 @@ def main():
     v_load.add_argument("--limit-files", type=int, help="Limit files loaded")
     v_load.add_argument("--force-truncate", action="store_true", help="Allow replacing a table that already has rows and no PK in a PARTIAL run (--company/--tables/--limit-files); full runs replace such tables automatically")
     v_load.add_argument("--dry-run", action="store_true", help="List the files that would be loaded without writing to the database")
+    v_load.add_argument("--staging", choices=["auto", "cluster", "temp"], default=None, help="Where the big staging tables live: cluster (UNLOGGED tables in sweep_stage on the Aurora cluster volume), temp (local disk) or auto (cluster for files >= --staging-min-mb; default auto, env SWEEP_STAGING)")
+    v_load.add_argument("--staging-min-mb", type=float, default=None, help="auto staging: a load whose files total at least this many (compressed MB) use cluster staging (default 256; env SWEEP_STAGING_MIN_MB)")
     v_load.add_argument("--reload", action="store_true", help="Load files again even when their S3 LastModified/ETag/size are unchanged")
     v_load.add_argument("--max-rejects", type=int, default=None, help="Fail a file when this many rows are rejected (default 0 = never fail; N = fail the file at N rejects)")
     v_load.add_argument("--bg", action="store_true", help="Run in background daemon")
@@ -680,6 +745,8 @@ def main():
         handle_vsam(args)
     elif args.command == "run-all":
         cmd_run_all(args)
+    elif args.command == "cleanup-stage":
+        sys.exit(cmd_cleanup_stage(args))
     elif args.command == "status":
         sweep_bg.print_status()
     elif args.command == "monitor":

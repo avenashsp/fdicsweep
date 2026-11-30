@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.6.0] - 2026-11-30
+
+### Changed - staging of big files (both Step 06 loaders)
+- **Big staging tables moved from TEMP tables to UNLOGGED tables in the new schema `sweep_stage`.** Observed on a Day-2 load of two 4.6 GB part files (db.r6g.2xlarge): `could not extend file "base/<db>/t36_<n>" with FileFallocate(): No space left on device`. A `t<backend>_<n>` file is a temp table, which lives on the instance's small LOCAL disk. **Correction of the 5.4.1 text:** chunking does *not* bound local-disk use - PostgreSQL deletes the file of a dropped or truncated table only at COMMIT, so inside one transaction per file the staging of all chunks is on disk at the same time (chunking still bounds memory and sort work; the comments, `--chunk-rows` help and docs say so now). UNLOGGED tables live on Aurora's auto-growing cluster volume and write no WAL.
+- The one-transaction-per-file guarantee, counters, rejects, row-count check, `load_log` / `load_rejects` rows and all results are unchanged. Tables are created inside the file's transaction (a failure or killed connection rolls them back, a success drops them explicitly before the COMMIT). Moved: Oracle `_raw`, `_stg`; shared `_existing`; VSAM `_raw<i>`, `_s<i>`, `_ex<i>`. `_c`, `_rej`, `_route` stay TEMP. Fast bulk (no staging) is untouched. Names come from one helper (`sweep_loadpipe.StageNames`: temp mode = byte-identical SQL to 5.5.0, checked against golden files; cluster mode = `"sweep_stage"."_raw_<token>"`, token = 8 characters, unique per load).
+- **Switch:** `--staging auto|cluster|temp` and `--staging-min-mb N` on `sweep.py oracle load-data` / `vsam load-data`, env `SWEEP_STAGING` / `SWEEP_STAGING_MIN_MB` (flag > env > default `auto` / `256`). `auto`: a load of at least 256 MB (compressed) uses cluster staging, smaller ones keep TEMP tables (faster, no catalog churn); for VSAM the sizes of all files of one load (a keyless table's group) are added. `temp` = the 5.5.0 behaviour. Cost note: cluster storage is slower and billed per I/O on standard Aurora.
+- **Schema:** `CREATE SCHEMA IF NOT EXISTS sweep_stage` in both `sweep_meta.sql` files and, once at the start of a Step 06 run (only when cluster staging can be used), by the loaders; a role without `USAGE` / `CREATE` gets a clear message (how to create/grant it, or use `--staging temp`). Every catalog scan ignores it (Steps 02, 05, 07, 08 and the VSAM Step 05); the DDL-history event-trigger functions skip `sweep_stage` objects so the immutable `sweep_ctl.ddl_history` is not filled by staging tables (re-run Step 05 without `--skip-meta` on an existing database to update the functions).
+- **New command `python3 sweep.py cleanup-stage [--dry-run] [--lock-timeout 2s]`:** lists the tables in `sweep_stage` with sizes, drops them (a table that cannot be locked is reported and skipped) and prints the space freed; exit code 0 when nothing is left behind. Tables are created inside the load's transaction, so any visible table is a committed leftover.
+- Logging: the "Started stream" line names the staging (`staging: cluster because 4,600 MB >= 256 MB`); the Step 06 summaries count the files staged on the cluster volume; Oracle `File_Execution_Details` has a `staging` column.
+
+---
+
 ## [5.5.0] - 2026-11-30
 
 ### Changed
@@ -95,7 +107,7 @@ Oracle Step 06 robust load release. The VSAM track is unchanged apart from the s
 ### Changed
 - `oracle_06_load_data.load_single_file` returns a `LoadOutcome` (status, rows, seconds, error + counts).
 - Staging temp tables live on instance-local storage, so size ~ file size; use `--fast-bulk` for very large initial loads.
-- Version 5.3.0; changelog renamed `CHANGELOG_v5.5.0.md`.
+- Version 5.3.0; changelog renamed `CHANGELOG_v5.6.0.md`.
 
 ---
 

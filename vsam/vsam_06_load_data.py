@@ -56,7 +56,10 @@ from sweep_common import (
     run_psql,
     run_psql_script,
 )
-from sweep_loadpipe import REJECT_TABLE, ensure_reject_table, load_table_meta, parse_output, probe_trigger_mode
+from sweep_loadpipe import (
+    DEFAULT_STAGING_MIN_MB, REJECT_TABLE, StageNames, choose_staging, ensure_reject_table, ensure_stage_schema, load_table_meta,
+    parse_output, probe_trigger_mode, stage_schema_needed, staging_settings,
+)
 from sweep_platform import atomic_write_json
 from sweep_s3meta import classify_loaded, head_many, make_meta, meta_from_row
 from sweep_streaming import stream_program_literal
@@ -452,9 +455,15 @@ def run_unit(table, specs, worker_id, run, tg_prof):
             s["stream_cmd"] = stream_program_literal(s["uri"])
             s["s3_meta"] = s["s3_meta"] or run["heads"].get(s["uri"])
         route = [(k, v) for k, v in get_active_schemas_map().items()]
+        # the big staging tables: TEMP (instance-local disk) or UNLOGGED in sweep_stage; one load covers the whole group
+        stage_mode, stage_why = choose_staging(run.get("staging", "auto"), run.get("staging_min_mb", DEFAULT_STAGING_MIN_MB),
+                                              sum(s["size_mb"] for s in specs))
+        stage_names = StageNames(stage_mode)
         unit = {"table": table, "files": specs, "dests": info["dests"], "cols": info["cols"], "arbiter": info["arbiter"],
-                "route": route, "max_rejects": run["max_rejects"], "replica": run["replica"], "encoding": PG_ENCODING}
-        logger.info(f"[Worker {worker_id}] Started: {names} -> {table} ({'upsert on ' + ', '.join(info['arbiter']) if info['arbiter'] else 'snapshot replace, no key'})")
+                "route": route, "max_rejects": run["max_rejects"], "replica": run["replica"], "encoding": PG_ENCODING,
+                "names": stage_names}
+        logger.info(f"[Worker {worker_id}] Started: {names} -> {table} ({'upsert on ' + ', '.join(info['arbiter']) if info['arbiter'] else 'snapshot replace, no key'}; "
+                    f"staging: {stage_mode} because {stage_why})")
         res = run_psql_script(build_unit_script(unit), options=PSQL_LOAD_OPTIONS)
         sec = round(time.time() - t0, 2)
         counts_raw, summary, rows = parse_output(res.stdout)
@@ -475,6 +484,7 @@ def run_unit(table, specs, worker_id, run, tg_prof):
             logger.warning(f"Could not record load seconds: {e}")
         results = [_file_result(s, "SUCCESS", round(sec / len(specs), 2), "", info, counts, summary, rows, worker_id, _mapped_set(s)) for s in specs]
         for r in results:
+            r["staging"] = stage_mode
             if r["rows_rejected"]:
                 logger.warning(f"[Worker {worker_id}] {r['filename']}: {r['rows_rejected']} row(s) rejected [{r['reject_reasons']}] "
                                f"(see sweep_ctl.load_rejects / the report)")
@@ -653,10 +663,21 @@ def main():
     parser.add_argument("--reload", action="store_true", help="Load files again even when their S3 LastModified/ETag/size are unchanged")
     parser.add_argument("--max-rejects", type=int, default=DEFAULT_MAX_REJECTS,
                         help=f"Fail (and roll back) a file when this many rows are rejected (default {DEFAULT_MAX_REJECTS} = never; only technical errors fail a file)")
+    parser.add_argument("--staging", choices=["auto", "cluster", "temp"], default=None,
+                        help="Where the big staging tables live: cluster = UNLOGGED tables in schema sweep_stage (Aurora cluster volume, "
+                             "no WAL), temp = TEMP tables on the instance's small local disk, auto = cluster when the files of one load "
+                             "add up to >= --staging-min-mb, temp otherwise (default auto; env SWEEP_STAGING)")
+    parser.add_argument("--staging-min-mb", type=float, default=None,
+                        help=f"auto staging: a load whose files total at least this many MB (compressed) uses cluster staging "
+                             f"(default {DEFAULT_STAGING_MIN_MB}; env SWEEP_STAGING_MIN_MB)")
     parser.add_argument("--dry-run", action="store_true", help="List the files and tables that would be loaded, then exit without writing")
     parser.add_argument("--bg", action="store_true", help="Run in background daemon mode")
     args = parser.parse_args()
 
+    try:
+        staging, staging_min_mb = staging_settings(args.staging, args.staging_min_mb)      # flag > SWEEP_STAGING* env > default
+    except ValueError as e:
+        parser.error(str(e))
     global FORCE_TRUNCATE, PARTIAL_RUN
     FORCE_TRUNCATE = args.force_truncate
     PARTIAL_RUN = bool(args.company or args.tables or args.limit_files)
@@ -746,7 +767,8 @@ def main():
 
     # HEAD right before loading: the load_log rows store exactly what was loaded
     heads = head_many([t["full_path"] for t in tasks])
-    run = {"max_rejects": args.max_rejects, "heads": heads, "replica": probe_trigger_mode() == "replica"}
+    run = {"max_rejects": args.max_rejects, "heads": heads, "replica": probe_trigger_mode() == "replica",
+           "staging": staging, "staging_min_mb": staging_min_mb}
 
     results = [{"s3_filename": t.get("s3_filename"), "filename": t.get("s3_filename"), "table": t["target_table"], "uri": t["full_path"],
                 "full_path": t["full_path"], "status": "SKIPPED", "seconds": 0, "rows_loaded": 0, "records_loaded": 0,
@@ -762,6 +784,15 @@ def main():
         else:
             units.append((table, group))        # all files of a table without a key replace it together
 
+    unit_sizes = [sum(float(t.get("size_mb", 0) or 0) for t in group) for _, group in units]
+    if stage_schema_needed(staging, staging_min_mb, unit_sizes):
+        try:
+            ensure_stage_schema()
+        except RuntimeError as e:
+            logger.error(str(e))
+            return False
+    logger.info(f"Staging tables: {staging}" + (f" (loads of >= {staging_min_mb:g} MB use UNLOGGED tables in sweep_stage on the cluster "
+                                                 f"volume, smaller ones TEMP tables)" if staging == "auto" else ""))
     max_workers = min(args.workers, max(1, len(units)))
     logger.info(f"Starting ingestion with {max_workers} worker threads ({len(units)} unit(s) of work)...")
 
@@ -861,6 +892,8 @@ def main():
         ("  - unchanged (identical, not touched)", total_unchanged),
         ("rejected (see Rejected_Rows sheet)", total_rejected),
         ("duplicate key rows dropped", total_dups),
+        "Staging",
+        ("files staged on the cluster volume", sum(1 for r in results if r.get("staging") == "cluster")),
     ])
     return failed_count == 0
 

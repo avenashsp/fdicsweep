@@ -21,7 +21,9 @@ together, so they share one transaction and one connection):
     END
 """
 from sweep_common import CTL_SCHEMA, lit, q
-from sweep_loadpipe import MAX_DUP_ROWS_PRINTED, MAX_REJECT_ROWS_PRINTED, REJECT_TABLE, TEXT_TYPES, upsert_statements
+from sweep_loadpipe import (
+    MAX_DUP_ROWS_PRINTED, MAX_REJECT_ROWS_PRINTED, REJECT_TABLE, TEXT_TYPES, StageNames, upsert_statements,
+)
 from sweep_s3meta import meta_sql_values
 
 WS = "E' \\t\\r\\n'"          # SQL constant holding the whitespace characters that are trimmed
@@ -49,10 +51,10 @@ def dest_expr(route_col, alias="r"):
     return (f"COALESCE((SELECT m.schema FROM _route m WHERE m.last3 = pg_temp.sw_last3({alias}.{q(route_col)})), 'bcs')")
 
 
-def _reject_inserts(i, f, meta_cols, arbiter, keyed):
+def _reject_inserts(i, f, meta_cols, arbiter, keyed, N):
     """Statements that reject rows of file i: PK rules (keyed), BAD_VALUE, NOT_NULL. Returns (sql list, typed stage sql)."""
     out = []
-    raw = f"_raw{i}"
+    raw = N.raw_i(i)
     dest = dest_expr(f["route_col"])
     if keyed:
         all_cols = [c for c in f["raw_cols"] if not c.startswith("_skip")]
@@ -86,7 +88,8 @@ def _reject_inserts(i, f, meta_cols, arbiter, keyed):
             f"WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = {i} AND b.row_no = r._row_no)) x WHERE cardinality(x.bad) > 0;\n")
 
     sel = ", ".join(f"NULLIF(btrim(r.{q(c)}, {WS}), '')::{meta_cols[c]['type']} AS {q(c)}" for c in f["present"])
-    stage = (f"CREATE TEMP TABLE _s{i} ON COMMIT DROP AS SELECT r._row_no, {dest} AS _dest, {sel} FROM {raw} r "
+    head, tail = N.create()
+    stage = (f"{head} {N.s_i(i)}{tail} AS SELECT r._row_no, {dest} AS _dest, {sel} FROM {raw} r "
              f"WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = {i} AND b.row_no = r._row_no);\nDROP TABLE {raw};\n")
     return out, stage
 
@@ -94,13 +97,14 @@ def _reject_inserts(i, f, meta_cols, arbiter, keyed):
 def build_unit_script(unit):
     """
     unit: {table, files, dests, cols (live column meta), arbiter (list, [] = keyless), route [(last3, schema)],
-           max_rejects, replica (bool), keyless_replace (bool)}
+           max_rejects, replica (bool), names (StageNames, default TEMP tables)}
     file: {i, uri, name, stream_cmd, raw_cols, present, route_col, header, delim_sql, quote_sql, size_bytes,
            s3_meta, snapshot_msg, worker_id}
     """
     table, files, dests, cols = unit["table"], unit["files"], unit["dests"], unit["cols"]
     arbiter = unit["arbiter"]
     keyed = bool(arbiter)
+    N = unit.get("names") or StageNames("temp")      # TEMP tables (default) or UNLOGGED tables in sweep_stage
     s = []
     add = s.append
     add("\\set ON_ERROR_STOP on\n\\pset tuples_only on\n\\pset format unaligned\nBEGIN;\n")
@@ -118,11 +122,12 @@ def build_unit_script(unit):
         i = f["i"]
         raw_defs = ", ".join(f"{q(c)} text" for c in f["raw_cols"])
         col_list = ", ".join(q(c) for c in f["raw_cols"])
-        add(f"CREATE TEMP TABLE _raw{i} (_row_no bigint GENERATED ALWAYS AS IDENTITY, {raw_defs}) ON COMMIT DROP;\n")
-        add(f"\\copy _raw{i} ({col_list}) FROM PROGRAM '{f['stream_cmd']}' WITH (FORMAT csv, HEADER {'true' if f['header'] else 'false'}, "
+        head, tail = N.create()
+        add(f"{head} {N.raw_i(i)} (_row_no bigint GENERATED ALWAYS AS IDENTITY, {raw_defs}){tail};\n")
+        add(f"\\copy {N.raw_i(i)} ({col_list}) FROM PROGRAM '{f['stream_cmd']}' WITH (FORMAT csv, HEADER {'true' if f['header'] else 'false'}, "
             f"DELIMITER {f['delim_sql']}{f['quote_sql']}, ENCODING '{unit['encoding']}');\n")
-        add(f"INSERT INTO _c SELECT 'raw|{i}', count(*) FROM _raw{i};\n")
-        stmts, stage = _reject_inserts(i, f, cols, arbiter, keyed)
+        add(f"INSERT INTO _c SELECT 'raw|{i}', count(*) FROM {N.raw_i(i)};\n")
+        stmts, stage = _reject_inserts(i, f, cols, arbiter, keyed, N)
         for st in stmts:
             add(st)
         add(stage)
@@ -130,18 +135,18 @@ def build_unit_script(unit):
         if nn:
             tests = ", ".join(f"CASE WHEN s.{q(c)} IS NULL THEN {lit(c)} END" for c in nn)
             add(f"INSERT INTO _rej SELECT {i}, s._dest, s._row_no, 'NOT_NULL', col, to_jsonb(s) - '_row_no' - '_dest' "
-                f"FROM _s{i} s CROSS JOIN LATERAL unnest(array_remove(ARRAY[{tests}], NULL)) AS col;\n"
-                f"DELETE FROM _s{i} s WHERE EXISTS (SELECT 1 FROM _rej r WHERE r.f = {i} AND r.row_no = s._row_no);\n")
+                f"FROM {N.s_i(i)} s CROSS JOIN LATERAL unnest(array_remove(ARRAY[{tests}], NULL)) AS col;\n"
+                f"DELETE FROM {N.s_i(i)} s WHERE EXISTS (SELECT 1 FROM _rej r WHERE r.f = {i} AND r.row_no = s._row_no);\n")
         if keyed:
             kc = ", ".join(q(c) for c in arbiter)
-            add(f"WITH d AS (DELETE FROM _s{i} s USING (SELECT _row_no FROM (SELECT _row_no, row_number() OVER "
-                f"(PARTITION BY _dest, {kc} ORDER BY _row_no DESC) AS rn FROM _s{i}) w WHERE rn > 1) l "
+            add(f"WITH d AS (DELETE FROM {N.s_i(i)} s USING (SELECT _row_no FROM (SELECT _row_no, row_number() OVER "
+                f"(PARTITION BY _dest, {kc} ORDER BY _row_no DESC) AS rn FROM {N.s_i(i)}) w WHERE rn > 1) l "
                 f"WHERE s._row_no = l._row_no RETURNING s._row_no, s._dest, to_jsonb(s) - '_row_no' - '_dest' AS js) "
                 f"INSERT INTO _rej SELECT {i}, _dest, _row_no, 'DUP_IN_FILE', {lit('key (' + ','.join(arbiter) + ')')}, js FROM d;\n")
         add(f"INSERT INTO _c SELECT 'rejected|{i}', count(DISTINCT row_no) FROM _rej WHERE f = {i} AND reason <> 'DUP_IN_FILE';\n"
             f"INSERT INTO _c SELECT 'dup|{i}', count(DISTINCT row_no) FROM _rej WHERE f = {i} AND reason = 'DUP_IN_FILE';\n")
         for d in dests:
-            add(f"INSERT INTO _c SELECT 'staged|{i}|{d}', count(*) FROM _s{i} WHERE _dest = {lit(d)};\n")
+            add(f"INSERT INTO _c SELECT 'staged|{i}|{d}', count(*) FROM {N.s_i(i)} WHERE _dest = {lit(d)};\n")
 
     # report what was found (echoed even when the unit then fails), then the reject limit
     add("SELECT '@@COUNTS@@' || json_object_agg(k, n) FROM _c;\n"
@@ -170,8 +175,8 @@ def build_unit_script(unit):
         for f in files:
             for d in dests:
                 for stmt in upsert_statements(f"{q(d)}.{q(table)}", f["present"], cols, a, set(f["present"]), False,
-                                              stg=f"_s{f['i']}", where=f"WHERE s._dest = {lit(d)}",
-                                              sfx=f"|{f['i']}|{d}", existing=f"_ex{f['i']}"):
+                                              stg=N.s_i(f["i"]), where=f"WHERE s._dest = {lit(d)}",
+                                              sfx=f"|{f['i']}|{d}", existing=N.existing_i(f["i"]), names=N):
                     add(stmt)
     else:
         for d in dests:       # snapshot replace: a destination that receives rows is emptied first
@@ -180,7 +185,8 @@ def build_unit_script(unit):
         for f in files:
             for d in dests:
                 for stmt in upsert_statements(f"{q(d)}.{q(table)}", f["present"], cols, None, set(f["present"]), False,
-                                              stg=f"_s{f['i']}", where=f"WHERE s._dest = {lit(d)}", sfx=f"|{f['i']}|{d}"):
+                                              stg=N.s_i(f["i"]), where=f"WHERE s._dest = {lit(d)}", sfx=f"|{f['i']}|{d}",
+                                              names=N):
                     add(stmt)
 
     # nothing may disappear silently
@@ -210,6 +216,7 @@ def build_unit_script(unit):
             f"AND split_part(k, '|', 2) = '{i}' GROUP BY 1) a WHERE n > 0 "
             f"UNION ALL SELECT 'bcs', 0 WHERE NOT EXISTS (SELECT 1 FROM _c WHERE split_part(k, '|', 1) IN {done_kinds} "
             f"AND split_part(k, '|', 2) = '{i}' AND n > 0)) z;\n")
+    add(N.drop_sql(*[n for f in files for n in (N.raw_i(f["i"]), N.s_i(f["i"]), N.existing_i(f["i"]))]))
     add("COMMIT;\n")
     return "".join(s)
 

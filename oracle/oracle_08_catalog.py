@@ -36,7 +36,7 @@ def fetch_schemas(catalog):
         SELECT nspname AS schema_name
         FROM pg_namespace
         WHERE nspname NOT LIKE 'pg_%'
-          AND nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta')
+          AND nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage')
         ORDER BY nspname;
     """
     try:
@@ -71,7 +71,7 @@ def fetch_tables(catalog):
         LEFT JOIN pg_namespace pn ON p.relnamespace = pn.oid
         WHERE c.relkind IN ('r', 'p')
           AND n.nspname NOT LIKE 'pg_%'
-          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta')
+          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage')
         ORDER BY n.nspname, c.relname;
     """
     try:
@@ -111,7 +111,7 @@ def fetch_columns(catalog):
           AND NOT a.attisdropped
           AND c.relkind IN ('r', 'p')
           AND n.nspname NOT LIKE 'pg_%'
-          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta')
+          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage')
         ORDER BY n.nspname, c.relname, a.attnum;
     """
     try:
@@ -149,7 +149,7 @@ def fetch_constraints(catalog):
         LEFT JOIN pg_class fc ON con.confrelid = fc.oid
         LEFT JOIN pg_namespace fn ON fc.relnamespace = fn.oid
         WHERE n.nspname NOT LIKE 'pg_%'
-          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta')
+          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage')
         ORDER BY n.nspname, c.relname, con.conname;
     """
     try:
@@ -181,7 +181,7 @@ def fetch_indexes(catalog):
         JOIN pg_class c ON idx.indrelid = c.oid
         JOIN pg_namespace n ON c.relnamespace = n.oid
         WHERE n.nspname NOT LIKE 'pg_%'
-          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta')
+          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage')
         ORDER BY n.nspname, c.relname, i.relname;
     """
     try:
@@ -204,7 +204,7 @@ def fetch_sequences(catalog):
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE c.relkind = 'S'
           AND n.nspname NOT LIKE 'pg_%'
-          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta')
+          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage')
         ORDER BY n.nspname, c.relname;
     """
     try:
@@ -224,7 +224,7 @@ def fetch_views(catalog):
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE c.relkind IN ('v', 'm')
           AND n.nspname NOT LIKE 'pg_%'
-          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta')
+          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage')
         ORDER BY n.nspname, c.relname;
     """
     try:
@@ -246,7 +246,7 @@ def fetch_triggers(catalog):
         JOIN pg_namespace n ON c.relnamespace = n.oid
         WHERE NOT t.tgisinternal
           AND n.nspname NOT LIKE 'pg_%'
-          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta')
+          AND n.nspname NOT IN ('information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage')
         ORDER BY n.nspname, c.relname, t.tgname;
     """
     try:

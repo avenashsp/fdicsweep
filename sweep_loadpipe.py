@@ -6,9 +6,12 @@ Both tracks load a file in ONE transaction through temporary tables (raw text ->
 report bad rows in sweep_ctl.load_rejects and reconcile the row counts. This module holds the parts that are
 identical: the reject table, trigger handling probe, output markers, and the "update only rows that differ" upsert.
 """
+import itertools
 import json
+import os
 import subprocess
 import tempfile
+import threading
 
 from sweep_common import CTL_SCHEMA, lit, q, query_db_dicts, run_psql
 from sweep_platform import group_popen_kwargs, kill_process_group
@@ -37,6 +40,127 @@ CREATE INDEX IF NOT EXISTS idx_sweep_load_rejects_uri ON {REJECT_TABLE} (uri);
 
 def ensure_reject_table():
     run_psql(REJECT_TABLE_DDL)
+
+
+# -----------------------------------------------------------------------------
+# Where the BIG staging tables live: TEMP (instance-local disk) or UNLOGGED tables in sweep_stage (cluster volume)
+# -----------------------------------------------------------------------------
+# A temp table is a file on the instance's small LOCAL disk, and PostgreSQL deletes the file of a dropped or
+# truncated table only at COMMIT - so inside one transaction per file the staging of ALL chunks sits on that disk at
+# the same time (chunking bounds memory and sort work, not local disk). Big loads therefore stage in UNLOGGED tables
+# in the schema `sweep_stage`: on Aurora they live on the auto-growing cluster volume and write no WAL. They are
+# created inside the file's transaction, so a failure rolls them back and a success drops them.
+STAGE_SCHEMA = "sweep_stage"
+STAGING_MODES = ("auto", "cluster", "temp")
+DEFAULT_STAGING_MIN_MB = 256
+_TOKEN_COUNTER = itertools.count(1)
+_TOKEN_LOCK = threading.Lock()
+
+
+def new_stage_token():
+    """Short (8 characters), unique per load: process id + a counter."""
+    with _TOKEN_LOCK:
+        n = next(_TOKEN_COUNTER)
+    return f"{os.getpid() & 0xffff:04x}{n & 0xffff:04x}"
+
+
+class StageNames:
+    """
+    Names (and CREATE syntax) of the big staging tables of ONE load.
+      temp    : "_raw", "_stg", "_existing", "_raw3", "_s3", "_ex3"   (byte-identical SQL to the pre-5.6 code)
+      cluster : "sweep_stage"."_raw_<token>" ... created as UNLOGGED tables, dropped explicitly before the COMMIT
+    The small tables (_c, _rej, _route) always stay TEMP and are not handled here.
+    """
+
+    def __init__(self, mode="temp", token=None):
+        if mode not in ("temp", "cluster"):
+            raise ValueError(f"staging mode must be 'temp' or 'cluster', not {mode!r}")
+        self.mode = mode
+        self.token = token or (new_stage_token() if mode == "cluster" else "")
+
+    @property
+    def cluster(self):
+        return self.mode == "cluster"
+
+    def _n(self, base):
+        return base if not self.cluster else f"{q(STAGE_SCHEMA)}.{q(f'{base}_{self.token}')}"
+
+    raw = property(lambda self: self._n("_raw"))
+    stg = property(lambda self: self._n("_stg"))
+    existing = property(lambda self: self._n("_existing"))
+
+    def raw_i(self, i):
+        return self._n(f"_raw{i}")
+
+    def s_i(self, i):
+        return self._n(f"_s{i}")
+
+    def existing_i(self, i):
+        return self._n(f"_ex{i}")
+
+    def create(self):
+        """(head, tail): `{head} <name> (...){tail}` / `{head} <name>{tail} AS SELECT ...`."""
+        if self.cluster:
+            return "CREATE UNLOGGED TABLE", ""            # ON COMMIT is not allowed for non-temp tables
+        return "CREATE TEMP TABLE", " ON COMMIT DROP"
+
+    def drop_sql(self, *names):
+        """
+        Explicit DROP of the cluster tables at the END of the transaction (before COMMIT); nothing in temp mode.
+        Without arguments: the Oracle set (raw, stg, existing); VSAM passes its per-file names.
+        """
+        if not self.cluster:
+            return ""
+        names = names or (self.raw, self.stg, self.existing)
+        return f"DROP TABLE IF EXISTS {', '.join(names)};\n"
+
+
+def staging_settings(flag_mode=None, flag_min_mb=None, env=None):
+    """(mode, min_mb) - the command-line flag wins over SWEEP_STAGING / SWEEP_STAGING_MIN_MB, which win over the default."""
+    env = os.environ if env is None else env
+    mode = (flag_mode or env.get("SWEEP_STAGING") or "auto").strip().lower()
+    if mode not in STAGING_MODES:
+        raise ValueError(f"staging must be one of {', '.join(STAGING_MODES)} (got {mode!r})")
+    raw_min = flag_min_mb if flag_min_mb is not None else (env.get("SWEEP_STAGING_MIN_MB") or DEFAULT_STAGING_MIN_MB)
+    try:
+        min_mb = float(raw_min)
+    except (TypeError, ValueError):
+        raise ValueError(f"staging minimum size must be a number of MB (got {raw_min!r})")
+    return mode, min_mb
+
+
+def choose_staging(mode, min_mb, size_mb):
+    """('temp' | 'cluster', reason) for one load of `size_mb` (compressed MB; the SUM of the group's files for VSAM)."""
+    if mode == "temp":
+        return "temp", "forced by --staging temp"
+    if mode == "cluster":
+        return "cluster", "forced by --staging cluster"
+    if size_mb >= min_mb:
+        return "cluster", f"{size_mb:,.0f} MB >= {min_mb:,.0f} MB"
+    return "temp", f"{size_mb:,.0f} MB < {min_mb:,.0f} MB"
+
+
+def stage_schema_needed(mode, min_mb, sizes_mb):
+    """True when at least one load of this run can use cluster staging."""
+    return mode == "cluster" or (mode == "auto" and any(s >= min_mb for s in sizes_mb))
+
+
+def ensure_stage_schema():
+    """
+    CREATE SCHEMA IF NOT EXISTS sweep_stage (once per run) and check that the loading role may use it. Raises
+    RuntimeError with a clear message otherwise.
+    """
+    howto = (f"create it once as a privileged user: CREATE SCHEMA {STAGE_SCHEMA}; and give the loading role access: "
+             f"GRANT USAGE, CREATE ON SCHEMA {STAGE_SCHEMA} TO <loading role>; - or load with --staging temp "
+             f"(staging on the instance's local disk).")
+    try:
+        run_psql(f"CREATE SCHEMA IF NOT EXISTS {q(STAGE_SCHEMA)};")
+    except RuntimeError as e:
+        raise RuntimeError(f"Cannot create the staging schema {STAGE_SCHEMA}: {str(e).splitlines()[-1][:200]}. To fix: {howto}")
+    ok = run_psql(f"SELECT has_schema_privilege(current_user, {lit(STAGE_SCHEMA)}, 'USAGE') "
+                  f"AND has_schema_privilege(current_user, {lit(STAGE_SCHEMA)}, 'CREATE')", tuples_only=True, unaligned=True)
+    if ok.strip().lower() not in ("t", "true"):
+        raise RuntimeError(f"The loading role has no USAGE and CREATE on schema {STAGE_SCHEMA}. To fix: {howto}")
 
 
 # -----------------------------------------------------------------------------
@@ -115,7 +239,8 @@ def _cmp(expr, type_name):
     return f"{expr}::text" if type_name in ("json", "xml") or type_name.startswith("point") else expr
 
 
-def upsert_statements(tgt, header_cols, cols, arbiter, present, identity, stg="_stg", where="", sfx="", existing="_existing"):
+def upsert_statements(tgt, header_cols, cols, arbiter, present, identity, stg="_stg", where="", sfx="", existing="_existing",
+                      names=None):
     """
     SQL statements that apply the staged rows `stg` to `tgt`:
       INSERT ... ON CONFLICT (key) DO UPDATE ... WHERE (target columns) IS DISTINCT FROM (file columns)
@@ -123,7 +248,7 @@ def upsert_statements(tgt, header_cols, cols, arbiter, present, identity, stg="_
     `where` restricts the staged rows (e.g. one destination schema). Columns that come FROM the file (modifieddate /
     modifiedby included) are source data and count as a change; audit values the tool sets itself are not compared.
     Inserts and updates are told apart by which staged keys existed BEFORE the statement (RETURNING xmax would not
-    work on partitioned tables).
+    work on partitioned tables). `names` (StageNames) decides whether the helper table `existing` is TEMP or UNLOGGED.
     """
     out = []
     head = ", ".join(q(c) for c in header_cols)
@@ -148,7 +273,8 @@ def upsert_statements(tgt, header_cols, cols, arbiter, present, identity, stg="_
         else:
             on_conflict = f" ON CONFLICT ({arb_list}) DO NOTHING"
         key_join = " AND ".join(f"t.{q(c)} = s.{q(c)}" for c in arbiter["cols"])
-        out.append(f"CREATE TEMP TABLE {existing} ON COMMIT DROP AS SELECT {', '.join('s.' + q(c) for c in arbiter['cols'])} "
+        head_sql, tail_sql = (names or StageNames("temp")).create()
+        out.append(f"{head_sql} {existing}{tail_sql} AS SELECT {', '.join('s.' + q(c) for c in arbiter['cols'])} "
                    f"FROM {stg} s {where} {'AND' if where else 'WHERE'} EXISTS (SELECT 1 FROM {tgt} t WHERE {key_join});\n")
         ret = ", ".join(q(c) for c in arbiter["cols"])
         e_join = " AND ".join(f"i.{q(c)} = e.{q(c)}" for c in arbiter["cols"])

@@ -66,7 +66,7 @@ def main():
     sql_check = """
     SELECT table_schema, table_name, table_type
     FROM information_schema.tables
-    WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'sweep_ctl', 'sweep_meta')
+    WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage')
     ORDER BY table_schema, table_name;
     """
     rows = query_db_rows(sql_check)

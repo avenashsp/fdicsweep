@@ -55,7 +55,7 @@ def get_known_tables():
         from sweep_common import query_db_dicts
         sql = (
             "SELECT table_schema, table_name FROM information_schema.tables "
-            "WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'sweep_ctl', 'sweep_meta')"
+            "WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage')"
         )
         for r in query_db_dicts(sql):
             s = (r.get("table_schema") or "").upper().strip()

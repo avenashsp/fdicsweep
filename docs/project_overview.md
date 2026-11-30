@@ -1,8 +1,8 @@
-# SWEEP Unified Data Migration Framework (v5.5.0)
+# SWEEP Unified Data Migration Framework (v5.6.0)
 
 ## 1. Executive Summary
 
-**SWEEP** (v5.5.0) is an enterprise-grade, high-throughput unified database migration framework built to migrate multi-terabyte financial datasets from both **Oracle SQL DDL dumps** and **VSAM flat files (COBOL copybooks)** into **AWS RDS Aurora PostgreSQL** with per-file transactional atomicity on the Oracle track, loud failures instead of silent data loss, and high ingestion velocity.
+**SWEEP** (v5.6.0) is an enterprise-grade, high-throughput unified database migration framework built to migrate multi-terabyte financial datasets from both **Oracle SQL DDL dumps** and **VSAM flat files (COBOL copybooks)** into **AWS RDS Aurora PostgreSQL** with per-file transactional atomicity on the Oracle track, loud failures instead of silent data loss, and high ingestion velocity.
 
 Unlike traditional migration tools that stage gigabytes or terabytes of CSV data onto local bastion disks or perform slow row-by-row ORM inserts, SWEEP uses a **zero-disk streaming pipeline** that pulls compressed data directly from Amazon S3, uncompresses it in memory via Unix pipes, and streams it into PostgreSQL with the CSV `\copy` protocol (Oracle track; the VSAM track routes rows by schema and sends them as batched `INSERT`s - see "Reliability & Safety Guarantees").
 
@@ -71,13 +71,13 @@ VSAM files always have a header row, but its names and column order differ from 
 - **Bad rows are reported, not fatal:** they are stored in `sweep_ctl.load_rejects` and shown in the `Reject_Summary` / `Rejected_Rows` sheets. The default (`--max-rejects 0`) never fails a file for rejected rows; `--max-rejects N` fails a file that reaches N.
 - **Upserts update only rows that differ:** `ON CONFLICT (key) DO UPDATE ... WHERE (target) IS DISTINCT FROM (file)`; identical rows are counted as `unchanged` and not touched.
 - **A file is "already loaded" only while its S3 `LastModified`, `ETag` and size still equal the values stored in `load_log`** (`s3_last_modified`, `s3_etag`, `s3_size`). A re-delivered file with the same name and path is loaded again; `--reload` forces a reload.
-- **Oracle temp storage:** big files are staged in chunks (default 2,000,000 rows, files of 256 MB+) inside the one transaction, so local temp storage holds one chunk; `--fast-bulk` loads bare tables (no keys, FK, CHECK, indexes or triggers; they may already hold rows, e.g. part files) directly with no staging at all (NOT NULL and identity columns are fine).
+- **Staging of big files:** temp tables live on the instance's small local disk and their space is freed only at COMMIT, so chunking bounds memory, not local disk. Loads of 256 MB+ (compressed; VSAM: the files of one load added up) therefore stage in UNLOGGED tables in the schema `sweep_stage` on the cluster volume (`--staging auto|cluster|temp`, `python3 sweep.py cleanup-stage` for leftovers); big files are also processed in chunks (default 2,000,000 rows) inside the one transaction; `--fast-bulk` loads bare tables (no keys, FK, CHECK, indexes or triggers; they may already hold rows, e.g. part files) directly with no staging at all (NOT NULL and identity columns are fine).
 - **Oracle load order:** parent tables first, level by level, from the foreign keys extracted in Step 01 (plus live FKs); `--fast-bulk` loads smallest to largest instead. Triggers are switched off for the load.
 - **VSAM:** a `load_log` row per destination schema (keyed `<uri>#<schema>`) is written inside the file's transaction. Tables without a key are replaced by the newest snapshot: all files of the table load in a single transaction, or the table keeps its old data. Rows missing from a newer snapshot of a keyed table are never deleted.
 - PostgreSQL **16 or later** is required (`pg_input_is_valid`); the loaders and `sweep.py check` verify it.
 - The primary key of `sweep_ctl.load_log` is `uri`; see `docs/sweep_outputs.md` for the full column list.
 
-### 7. Reliability & Safety Guarantees (v5.5.0)
+### 7. Reliability & Safety Guarantees (v5.6.0)
 - **Exit codes:** every step exits non-zero when it cannot do its job (missing inputs, failed loads, failed DDL, failed validation), so `run-all` and CI stop at the first failing step.
 - **No shell injection:** S3 keys and file names are never interpolated into shell command lines. Python callers use argument lists; the one `\copy ... FROM PROGRAM '...'` command string is built with `shlex.quote`. Keys containing spaces, quotes, `;` or `$()` load correctly.
 - **Stream errors are visible:** S3 / gzip failures surface as errors (not as "empty file"); header and sample peeks check the pipeline's exit status and stderr.
@@ -88,6 +88,7 @@ VSAM files always have a header row, but its names and column order differ from 
 
 ### 8. Dual-Track Operational Monitoring
 - `python3 sweep.py monitor`: Real-time dashboard showing live throughput, in-flight streams, progress bars, committed row totals, and average speeds across Oracle and VSAM tracks simultaneously.
+- `python3 sweep.py cleanup-stage [--dry-run]`: drops leftover staging tables of big loads (schema `sweep_stage`; normally empty).
 - `python3 sweep.py status`: Real-time process table showing background daemon state, runtime, PIDs, and finish codes.
 - `python3 sweep.py check`: Pre-flight environment diagnostics validating Python modules, PostgreSQL connectivity, AWS CLI/Boto3, and input directory structures.
 
@@ -97,7 +98,7 @@ VSAM files always have a header row, but its names and column order differ from 
 
 ```
 fdicsweep/
-├── sweep.py                     # Root unified CLI entrypoint (v5.5.0)
+├── sweep.py                     # Root unified CLI entrypoint (v5.6.0)
 ├── sweep.env                    # Environment variables (RDS endpoint, credentials, S3 buckets) - git-ignored
 ├── sweep.env.sample             # Sample environment template
 ├── sweep_common.py              # Config/env loading, psql helpers (timeouts, retries), logging, Excel, type mapping
@@ -158,13 +159,13 @@ fdicsweep/
 │
 ├── tests/                       # pytest suite (unit + PostgreSQL integration tests)
 ├── .github/workflows/ci.yml     # CI: compile, pyflakes, pytest against PostgreSQL 16
-├── docs/                        # DOCUMENTATION (v5.5.0)
+├── docs/                        # DOCUMENTATION (v5.6.0)
 │   ├── project_overview.md      # Architecture, executive summary, design principles
 │   ├── commands_oracle.md       # Complete CLI command reference for Oracle track
 │   ├── commands_vsam.md         # Complete CLI command reference for VSAM track
 │   ├── flag_arguments.md        # Comprehensive CLI flags & environment variables reference
 │   └── sweep_outputs.md         # Operational monitoring sample outputs & Excel structures
-└── CHANGELOG_v5.5.0.md                 # Release changelog and version history (newest first)
+└── CHANGELOG_v5.6.0.md                 # Release changelog and version history (newest first)
 ```
 
 > **How steps are launched.** Steps are modules run from the repository root: `python3 -m oracle.oracle_06_load_data ...`

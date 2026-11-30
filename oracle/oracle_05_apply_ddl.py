@@ -78,7 +78,7 @@ def deploy_ddl(schemas_filter=None, skip_meta=False):
     verified_tables = []
     try:
         sql_tables = ("SELECT table_schema, table_name FROM information_schema.tables "
-                      "WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'sweep_ctl', 'sweep_meta') "
+                      "WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'sweep_ctl', 'sweep_meta', 'sweep_stage') "
                       "ORDER BY table_schema, table_name")
         tbl_rows = query_db_dicts(sql_tables)
 

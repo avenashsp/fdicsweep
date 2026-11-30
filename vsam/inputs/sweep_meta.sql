@@ -8,6 +8,10 @@
 -- -----------------------------------------------------------------------------
 CREATE SCHEMA IF NOT EXISTS sweep_ctl;
 
+-- Staging tables (UNLOGGED, cluster volume) of big file loads; created and dropped inside each load's
+-- transaction and never read by anything else. `python3 sweep.py cleanup-stage` removes leftovers.
+CREATE SCHEMA IF NOT EXISTS sweep_stage;
+
 -- Atomic file load log: tracks every S3 file loaded into PostgreSQL
 CREATE TABLE IF NOT EXISTS sweep_ctl.load_log (
     uri             text PRIMARY KEY,
@@ -91,6 +95,8 @@ BEGIN
     FOR r IN SELECT * FROM pg_event_trigger_ddl_commands()
     LOOP
         found_cmd := true;
+        -- staging tables of big loads (schema sweep_stage) are created / dropped constantly: not an audit event
+        CONTINUE WHEN r.schema_name = 'sweep_stage' OR r.object_identity LIKE 'sweep_stage.%';
         INSERT INTO sweep_ctl.ddl_history (
             username,
             sessionuser,
@@ -112,7 +118,7 @@ BEGIN
         );
     END LOOP;
 
-    IF NOT found_cmd THEN
+    IF NOT found_cmd AND current_query() !~* 'sweep_stage' THEN       -- (DROP statements report no command rows)
         INSERT INTO sweep_ctl.ddl_history (
             username,
             sessionuser,
@@ -147,7 +153,7 @@ DECLARE
 BEGIN
     FOR r IN SELECT * FROM pg_event_trigger_dropped_objects()
     LOOP
-        IF r.original THEN
+        IF r.original AND COALESCE(r.schema_name, '') <> 'sweep_stage' AND COALESCE(r.object_identity, '') NOT LIKE 'sweep_stage.%' THEN
             INSERT INTO sweep_ctl.ddl_history (
                 username,
                 sessionuser,

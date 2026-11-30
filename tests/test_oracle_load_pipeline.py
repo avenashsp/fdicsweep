@@ -380,3 +380,121 @@ def test_row_with_several_violations_is_counted_once_when_chunked(gz_file):
     body = "id,a,b\n1,,\n2,x,y\n3,,\n4,x,y\n5,,\n"
     o = _chunked(gz_file, "a.csv.gz", body, "pp", "t", rows=2)
     assert (o.status, o.read, o.inserted, o.rejected) == ("SUCCESS", 5, 2, 3), o.error
+
+
+# ---------------------------------------------------------------- cluster staging (5.6.0)
+from pathlib import Path as _P                                                                    # noqa: E402
+from sweep_loadpipe import (StageNames, choose_staging, staging_settings, stage_schema_needed)    # noqa: E402
+
+GOLDEN = _P(__file__).parent / "data" / "golden_oracle_staged_temp.sql"
+
+
+def _golden_meta():
+    cols = {"id": {"type": "integer", "notnull": True, "hasdef": False, "identity": "", "generated": ""},
+            "v": {"type": "text", "notnull": False, "hasdef": False, "identity": "", "generated": ""},
+            "n": {"type": "numeric(10,2)", "notnull": False, "hasdef": False, "identity": "", "generated": ""},
+            "ref": {"type": "integer", "notnull": False, "hasdef": False, "identity": "", "generated": ""},
+            "code": {"type": "character varying(5)", "notnull": False, "hasdef": False, "identity": "", "generated": ""},
+            "modifieddate": {"type": "timestamp without time zone", "notnull": False, "hasdef": True, "identity": "", "generated": ""}}
+    meta = {"table": "t", "columns": cols,
+            "keys": [{"name": "t_pkey", "primary": True, "cols": ["id"]}, {"name": "uq_code", "primary": False, "cols": ["code"]}],
+            "checks": [{"name": "ck_n", "expr": "n > 0", "cols": ["n"]}],
+            "fks": [{"name": "fk_ref", "parent": "s1.parent", "self_ref": False, "cols": ["ref"], "parent_cols": ["id"]}],
+            "triggers": ["trg_a"], "indexes": [], "all_triggers": []}
+    hdr = ["id", "v", "n", "ref", "code"]
+    plan, problem = pl.plan_load(meta, hdr)
+    assert not problem
+    return meta, hdr, plan
+
+
+def test_temp_mode_sql_is_byte_identical_to_the_pre_5_6_golden_file():
+    meta, hdr, plan = _golden_meta()
+    out = []
+    for mode in ("replica", "disable"):
+        out.append("-- single pass, trigger mode " + mode)
+        out.append(pl.build_staged_script("s1", "t", hdr, "CMD", meta, plan, mode, 5, "s3://b/f.csv.gz", "LOG;"))
+    out += ["-- chunked pieces", pl.staged_prologue("s1", "t", hdr, meta, "replica"), pl.copy_from_stdin(hdr),
+            pl.staged_chunk("s1", "t", hdr, meta, plan, 5, 2), pl.staged_epilogue("s1", "t", meta, "replica", "s3://b/f.csv.gz", "LOG;"),
+            "-- fast", pl.build_fast_script("s1", "t", hdr, "CMD", meta, "replica", "LOG;")]
+    assert "\n".join(out) == GOLDEN.read_text()
+    assert pl.build_staged_script("s1", "t", hdr, "CMD", meta, plan, "replica", 5, "u", "LOG;", StageNames("temp")) == \
+        pl.build_staged_script("s1", "t", hdr, "CMD", meta, plan, "replica", 5, "u", "LOG;")
+
+
+def test_cluster_mode_tables_are_unlogged_qualified_unique_and_dropped_at_the_end():
+    meta, hdr, plan = _golden_meta()
+    a, b = StageNames("cluster"), StageNames("cluster")
+    assert a.token != b.token and len(a.token) <= 8 and a.raw != b.raw and a.stg != b.stg and a.existing != b.existing
+    sql = pl.build_staged_script("s1", "t", hdr, "CMD", meta, plan, "replica", 5, "u", "LOG;", a)
+    assert f'CREATE UNLOGGED TABLE "sweep_stage"."_raw_{a.token}" (_row_no bigint GENERATED ALWAYS AS IDENTITY' in sql
+    assert f'CREATE UNLOGGED TABLE "sweep_stage"."_stg_{a.token}" AS SELECT' in sql
+    assert f'CREATE UNLOGGED TABLE "sweep_stage"."_existing_{a.token}" AS SELECT' in sql
+    assert "CREATE TEMP TABLE _c " in sql and "CREATE TEMP TABLE _rej " in sql                    # the small ones stay TEMP
+    stage_creates = [ln for ln in sql.splitlines() if "UNLOGGED" in ln]
+    assert stage_creates and not any("ON COMMIT" in ln for ln in stage_creates)
+    assert not any(t in sql for t in (" _raw ", " _stg ", " _existing ")) or "TEMP TABLE _raw" not in sql
+    tail = sql[sql.rindex("DROP TABLE IF EXISTS"):]
+    assert tail.index(f'"_raw_{a.token}"') >= 0 and tail.index("COMMIT;") > tail.index("DROP TABLE IF EXISTS")
+    assert f'"_stg_{b.token}"' not in sql                                                         # two tokens never collide
+    assert StageNames("temp").drop_sql() == ""
+
+
+def test_choose_staging_and_settings():
+    assert choose_staging("auto", 256, 4600)[0] == "cluster" and choose_staging("auto", 256, 255.9)[0] == "temp"
+    assert choose_staging("auto", 256, 256)[0] == "cluster" and choose_staging("temp", 256, 9999)[0] == "temp"
+    assert choose_staging("cluster", 256, 1)[0] == "cluster"
+    assert staging_settings(None, None, env={}) == ("auto", 256.0)
+    assert staging_settings(None, None, env={"SWEEP_STAGING": "temp", "SWEEP_STAGING_MIN_MB": "100"}) == ("temp", 100.0)
+    assert staging_settings("cluster", 5, env={"SWEEP_STAGING": "temp", "SWEEP_STAGING_MIN_MB": "100"}) == ("cluster", 5.0)   # flag wins
+    with pytest.raises(ValueError):
+        staging_settings("disk", None, env={})
+    assert stage_schema_needed("auto", 256, [1, 300]) and not stage_schema_needed("auto", 256, [1, 255])
+    assert stage_schema_needed("cluster", 256, []) and not stage_schema_needed("temp", 256, [9999])
+
+
+def _no_stage_tables():
+    return _q("SELECT count(*) FROM pg_class WHERE relnamespace = to_regnamespace('sweep_stage') AND relkind IN ('r','p')")
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_cluster_staging_gives_the_same_result_as_temp_and_leaves_nothing_behind(gz_file, chunked):
+    c.run_psql("CREATE SCHEMA IF NOT EXISTS sweep_stage")
+    body = "id,v,n\n" + "".join(f"{i},v{i},{i}\n" for i in range(1, 11)) + "3,again,3\n"
+    results = {}
+    for mode in ("temp", "cluster"):
+        _t("pu", f"t_{mode}_{int(chunked)}", "id int primary key, v text, n int")
+        o = _load(gz_file, f"{mode}.csv.gz", body, "pu", f"t_{mode}_{int(chunked)}", staging=mode, staging_min_mb=256,
+                  **({"chunk_rows": 3, "chunk_min_mb": 0} if chunked else {}))
+        assert o.status == "SUCCESS", o.error
+        results[mode] = (o.inserted, o.updated, o.unchanged, o.rejected, o.duplicates, o.read,
+                         _q(f"SELECT string_agg(id || v, ',' ORDER BY id) FROM pu.t_{mode}_{int(chunked)}"), o.staging)
+    assert results["temp"][:7] == results["cluster"][:7]
+    assert (results["temp"][7], results["cluster"][7]) == ("temp", "cluster")
+    assert _no_stage_tables() == "0"
+    assert _q("SELECT count(*) FROM sweep_ctl.ddl_history WHERE object_identity LIKE 'sweep_stage.%' OR query_text LIKE '%sweep_stage%'") == "0"
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_a_failing_cluster_staged_file_leaves_no_staging_table(gz_file, chunked):
+    c.run_psql("CREATE SCHEMA IF NOT EXISTS sweep_stage")
+    _t("pv", "t", "id int primary key, v text not null")
+    body = "id,v\n" + "".join(f"{i},\n" for i in range(1, 7)) + "100,ok\n"
+    o = _load(gz_file, "a.csv.gz", body, "pv", "t", staging="cluster", max_rejects=4,
+              **({"chunk_rows": 2, "chunk_min_mb": 0} if chunked else {}))
+    assert o.status == "FAILED" and "Too many rejected rows" in o.error
+    assert _no_stage_tables() == "0" and _q("SELECT count(*) FROM pv.t") == "0"
+
+
+def test_the_stage_schema_check_and_cleanup_command(pg_db, capsys):
+    import sweep
+    from sweep_loadpipe import ensure_stage_schema
+    ensure_stage_schema()                                                                          # creates it, role has access
+    assert _q("SELECT to_regnamespace('sweep_stage') IS NOT NULL") == "t"
+    c.run_psql("CREATE UNLOGGED TABLE sweep_stage._raw_dead (a int); INSERT INTO sweep_stage._raw_dead SELECT generate_series(1, 1000)")
+    import argparse
+    assert sweep.cmd_cleanup_stage(argparse.Namespace(dry_run=True, lock_timeout="2s")) == 1
+    assert _no_stage_tables() == "1"                                                               # dry run drops nothing
+    assert sweep.cmd_cleanup_stage(argparse.Namespace(dry_run=False, lock_timeout="2s")) == 0
+    assert _no_stage_tables() == "0" and "dropped _raw_dead" in capsys.readouterr().out
+    assert sweep.cmd_cleanup_stage(argparse.Namespace(dry_run=False, lock_timeout="2s")) == 0     # nothing left: exit 0
+    assert sweep.cmd_cleanup_stage(argparse.Namespace(dry_run=False, lock_timeout="two seconds")) == 2

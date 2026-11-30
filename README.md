@@ -1,4 +1,4 @@
-# SWEEP: Unified Data Migration Framework (v5.5.0)
+# SWEEP: Unified Data Migration Framework (v5.6.0)
 
 SWEEP migrates large financial datasets into **AWS RDS Aurora PostgreSQL** from two sources:
 
@@ -54,6 +54,30 @@ Every step exits `0` on success and non-zero on failure.
 > run (`--company` / `--tables` / `--limit-files`) replacing a populated table needs `--force-truncate`. `--dry-run` lists
 > what would be loaded.
 
+### Staging of big files
+
+The staged load keeps a file's rows in staging tables while it validates them. **Temp tables live on the instance's small local disk**, and PostgreSQL deletes the file of a dropped or truncated table only at `COMMIT`. Because each file is loaded in one transaction, the staging of *all* chunks of a big file sits on that disk at the same time - `--chunk-rows` bounds memory and sort work, **not** local-disk use. That is what filled the disk on 4.6 GB part files ("could not extend file ... No space left on device").
+
+Since 5.6.0 big loads stage in **UNLOGGED tables in the schema `sweep_stage`**, which Aurora keeps on the auto-growing cluster volume and which write no WAL. The tables are created inside the file's transaction, so a failure (or a killed connection) rolls them back and a success drops them; the one-transaction-per-file guarantee, counts, rejects and reconciliation are unchanged. The small tables (`_c`, `_rej`, `_route`) always stay temp.
+
+| setting | values | default |
+|---|---|---|
+| `--staging` / env `SWEEP_STAGING` | `auto` = cluster for loads of at least `--staging-min-mb`, temp for smaller ones; `cluster` = always `sweep_stage`; `temp` = always temp tables (the pre-5.6 behaviour, the rollback path) | `auto` |
+| `--staging-min-mb` / env `SWEEP_STAGING_MIN_MB` | threshold in compressed MB; for VSAM the **sum** of the files of one load (all files of a keyless table share one load) | `256` |
+
+The flag wins over the environment, the environment over the default. `--chunk-rows` / `--chunk-min-mb` are independent. Cost note: cluster storage is slower than the local disk and is billed per I/O on standard Aurora, so only big files use it.
+
+Step 06 creates the schema once at the start of a run (`CREATE SCHEMA IF NOT EXISTS sweep_stage`, only when cluster staging can be used) and stops with a clear message if the loading role lacks `USAGE` / `CREATE` on it (create it as a privileged user, `GRANT USAGE, CREATE ON SCHEMA sweep_stage TO <loading role>`, or use `--staging temp`). Step 05 creates it too (`sweep_meta.sql`). The schema is ignored by every catalog scan and audit, and the DDL-history event triggers skip it. Re-run Step 05 (without `--skip-meta`) on an existing database to update the event-trigger functions.
+
+Leftovers of a killed load cannot normally exist (the tables vanish with the transaction), but if any are found:
+
+```bash
+python3 sweep.py cleanup-stage --dry-run      # list the tables in sweep_stage and their sizes
+python3 sweep.py cleanup-stage                # drop them (--lock-timeout 2s: a table that cannot be locked is reported and skipped)
+```
+
+Exit code 0 means nothing is left behind.
+
 ### Pipeline stages
 
 | # | Oracle | VSAM |
@@ -99,4 +123,4 @@ python3 -m pytest                     # PG* env vars (or SWEEP_ALLOW_NO_PASSWORD
 - [VSAM commands](docs/commands_vsam.md)
 - [Flag and environment reference](docs/flag_arguments.md)
 - [Sample outputs](docs/sweep_outputs.md)
-- [Changelog](CHANGELOG_v5.5.0.md)
+- [Changelog](CHANGELOG_v5.6.0.md)

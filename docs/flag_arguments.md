@@ -1,4 +1,4 @@
-# SWEEP Migration Framework - Complete CLI Flags Reference (v5.5.0)
+# SWEEP Migration Framework - Complete CLI Flags Reference (v5.6.0)
 
 Complete flags reference for all CLI commands and python scripts in the **SWEEP Unified Data Migration Framework** across both **Oracle** and **VSAM** tracks.
 
@@ -21,7 +21,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | **03** | `oracle.oracle_03_type_gate`<br>`python3 sweep.py oracle gate` | `'--rows ROWS'`, `'--tables TABLES'`, `'--max-tables MAX_TABLES'`, `'--bg'`, `'-h, --help'` |
 | **04** | `oracle.oracle_04_generate_ddl`<br>`python3 sweep.py oracle gen-ddl` | `'--owners OWNERS'`, `'--tables TABLES'`, `'--bg'`, `'-h, --help'` |
 | **05** | `oracle.oracle_05_apply_ddl`<br>`python3 sweep.py oracle apply-ddl` | `'--schemas SCHEMAS'`, `'--skip-meta'`, `'--bg'`, `'-h, --help'` |
-| **06** | `oracle.oracle_06_load_data`<br>`python3 sweep.py oracle load-data` | `'--workers WORKERS'`, `'--tables TABLES'`, `'--exclude-tables EXCLUDE_TABLES'`, `'--file FILE'`, `'--filename FILENAME'`, `'--gate-pass'`, `'--limit-files LIMIT_FILES'`, `'--max-size-mb MAX_SIZE_MB'`, `'--min-size-mb MIN_SIZE_MB'`, `'--dry-run'`, `'--reload'`, `'--max-rejects MAX_REJECTS'`, `'--fast-bulk'`, `'--chunk-rows CHUNK_ROWS'`, `'--chunk-min-mb CHUNK_MIN_MB'`, `'--trigger-mode TRIGGER_MODE'`, `'--bg'`, `'-h, --help'` |
+| **06** | `oracle.oracle_06_load_data`<br>`python3 sweep.py oracle load-data` | `'--workers WORKERS'`, `'--tables TABLES'`, `'--exclude-tables EXCLUDE_TABLES'`, `'--file FILE'`, `'--filename FILENAME'`, `'--gate-pass'`, `'--limit-files LIMIT_FILES'`, `'--max-size-mb MAX_SIZE_MB'`, `'--min-size-mb MIN_SIZE_MB'`, `'--dry-run'`, `'--reload'`, `'--max-rejects MAX_REJECTS'`, `'--fast-bulk'`, `'--chunk-rows CHUNK_ROWS'`, `'--chunk-min-mb CHUNK_MIN_MB'`, `'--staging {auto,cluster,temp}'`, `'--staging-min-mb STAGING_MIN_MB'`, `'--trigger-mode TRIGGER_MODE'`, `'--bg'`, `'-h, --help'` |
 | **07** | `oracle.oracle_07_load_objects`<br>`python3 sweep.py oracle load-obj` | `'--stage {all,pk,alter,index,fk,validate,views,triggers}'`, `'--schemas SCHEMAS'`, `'--only-loaded'`, `'--bg'`, `'-h, --help'` |
 | **08** | `oracle.oracle_08_validate`<br>`python3 sweep.py oracle validate` | `'--exact-counts'`, `'--tables TABLES'`, `'--schemas SCHEMAS'`, `'--file FILE'`, `'--bg'`, `'-h, --help'` |
 | **All** | `python3 sweep.py oracle run-all` | `'--workers WORKERS'`, `'--bg'`, `'-h, --help'` |
@@ -37,7 +37,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | **03** | `vsam.vsam_03_type_gate`<br>`python3 sweep.py vsam type-gate` | `'--workers WORKERS'`, `'--company COMPANY'`, `'--bg'`, `'-h, --help'` |
 | **04** | `vsam.vsam_04_generate_ddl`<br>`python3 sweep.py vsam gen-ddl` | `'--company COMPANY'`, `'--execute'`, `'--bg'`, `'-h, --help'` |
 | **05** | `vsam.vsam_05_apply_ddl`<br>`python3 sweep.py vsam apply-ddl` | `'--skip-meta'`, `'--bg'`, `'-h, --help'` |
-| **06** | `vsam.vsam_06_load_data`<br>`python3 sweep.py vsam load-data` | `'--workers WORKERS'`, `'--company COMPANY'`, `'--tables TABLES'`, `'--limit-files LIMIT_FILES'`, `'--force-truncate'`, `'--reload'`, `'--max-rejects MAX_REJECTS'`, `'--dry-run'`, `'--bg'`, `'-h, --help'` |
+| **06** | `vsam.vsam_06_load_data`<br>`python3 sweep.py vsam load-data` | `'--workers WORKERS'`, `'--company COMPANY'`, `'--tables TABLES'`, `'--limit-files LIMIT_FILES'`, `'--force-truncate'`, `'--reload'`, `'--max-rejects MAX_REJECTS'`, `'--staging {auto,cluster,temp}'`, `'--staging-min-mb STAGING_MIN_MB'`, `'--dry-run'`, `'--bg'`, `'-h, --help'` |
 | **07** | `vsam.vsam_07_validate`<br>`python3 sweep.py vsam validate` | `'--exact-counts'`, `'--tables TABLES'`, `'--schema SCHEMA'`, `'--bg'`, `'-h, --help'` |
 | **All** | `python3 sweep.py vsam run-all` | `'--workers WORKERS'`, `'--force-truncate'`, `'--tbl-col {headers,copybook}'`, `'--bg'`, `'-h, --help'` |
 
@@ -53,6 +53,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | `python3 sweep.py monitor` | `'-w, --watch'`, `'--interval INTERVAL'`, `'--track {all,oracle,vsam}'`, `'--no-color'`, `'-h, --help'` |
 | `python3 sweep.py logs` | `'-f, --follow'`, `'-n, --lines LINES'`, `'--track {oracle,vsam}'`, `'--file FILE'`, `'-h, --help'` |
 | `python3 sweep.py stop` | `'--name NAME'`, `'--kill-db'`, `'-h, --help'` |
+| `python3 sweep.py cleanup-stage` | `'--dry-run'`, `'--lock-timeout LOCK_TIMEOUT'`, `'-h, --help'` |
 | `python3 sweep.py run-all` | `'--track {oracle,vsam,all}'`, `'--workers WORKERS'`, `'--force-truncate'`, `'--tbl-col {headers,copybook}'`, `'--bg'`, `'-h, --help'` |
 
 ---
@@ -148,6 +149,8 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | `--fast-bulk` | flag | false | Oracle Step 06: direct COPY (no temp staging, no bad-row isolation: one bad row fails the file) for a **bare** table - no primary / unique key, foreign key, CHECK, index of any kind (also on partitions) and no user trigger; NOT NULL, identity BY DEFAULT and serial defaults are fine. The table may already hold rows (part files of one table). Any other table uses the staged load and the log names the object that forced it. Also loads smallest to largest instead of parent tables first | `--fast-bulk` |
 | `--chunk-rows` | int | 2000000 | Oracle Step 06: rows per chunk when a big file is staged (one transaction, temp tables emptied after each chunk); `0` = never chunk | `--chunk-rows 1000000` |
 | `--chunk-min-mb` | float | 256 | Oracle Step 06: only files at least this big (compressed size) are loaded in chunks | `--chunk-min-mb 100` |
+| `--staging` | choice | auto | Step 06 (both tracks): where the big staging tables live - `cluster` = UNLOGGED tables in schema `sweep_stage` (Aurora cluster volume, no WAL), `temp` = TEMP tables on the local disk (pre-5.6), `auto` = cluster for loads of at least `--staging-min-mb`. Env `SWEEP_STAGING`; the flag wins | `--staging cluster` |
+| `--staging-min-mb` | float | 256 | Step 06 (both tracks): `auto` staging threshold in compressed MB (VSAM: the sum of the files of one load). Env `SWEEP_STAGING_MIN_MB` | `--staging-min-mb 100` |
 | `--trigger-mode` | choice | auto | Oracle Step 06: how triggers are switched off while loading: `replica` (session_replication_role, no lock), `disable` (ALTER TABLE DISABLE TRIGGER), `auto` | `--trigger-mode disable` |
 | `--bg` | flag | false | Run as detached background daemon *(CLI only)* | `python3 sweep.py oracle load-data --bg` |
 
@@ -259,6 +262,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | `--tables TABLES`| string | all tables | Comma-separated target tables to load | `--tables vsamkorg` |
 | `--limit-files N`| integer | all files | Limit total number of files loaded (testing) | `--limit-files 2` |
 | `--force-truncate` | flag | false | Tables without a PK are replaced by the newest snapshot automatically in a full run. In a PARTIAL run (`--company`, `--tables`, `--limit-files`) replacing a table that already has rows needs this flag, because other source files of the table may be missing | `--force-truncate` |
+| `--staging` / `--staging-min-mb` | choice / float | auto / 256 | VSAM Step 06: same as the Oracle flags - big staging tables in UNLOGGED `sweep_stage` tables when the files of one load total at least the threshold | `--staging cluster` |
 | `--reload` | flag | false | VSAM Step 06: load files again even when their S3 LastModified / ETag / size are unchanged | `--reload` |
 | `--max-rejects` | int | 0 | VSAM Step 06: fail and roll back a file when this many rows are rejected (`BAD_VALUE`, `NOT_NULL`, `PK_BLANK`, `PK_SENTINEL`, `ALL_NULL`). `0` (default) = rejected rows never fail a file | `--max-rejects 25` |
 | `--dry-run` | flag | false | List the files that would be loaded; no database changes | `--dry-run` |
@@ -318,6 +322,14 @@ View or stream execution logs.
 
 ---
 
+### `python3 sweep.py cleanup-stage`
+Drops the leftover staging tables in schema `sweep_stage` (normally empty: the tables are created inside each load's transaction and vanish with it).
+
+| Flag | Type | Default | Description | Example |
+|---|---|---|---|---|
+| `--dry-run` | flag | false | List the tables and their sizes without dropping them (exit code 1 when any are found) | `python3 sweep.py cleanup-stage --dry-run` |
+| `--lock-timeout T` | string | `2s` | Give up on a table that cannot be locked within this time (`500ms`, `2s`, `1min`); it is reported and skipped (exit code 1) | `--lock-timeout 10s` |
+
 ### `python3 sweep.py stop`
 Terminate running background migration jobs cleanly: each registered PID is verified to be a SWEEP supervisor (a stale/re-used PID is never signalled), then the supervisor's whole process group (psql, aws, gzip children included) is terminated.
 
@@ -361,6 +373,8 @@ All parameters can be pre-configured via `sweep.env` located in the root reposit
 | `SWEEP_PSQL_TIMEOUT` | Timeout in seconds for every `psql` call (queries, DDL files) | `7200` |
 | `SWEEP_LOAD_TIMEOUT` | Timeout in seconds for one file load (`\copy` pipeline); `0` disables. The load and its S3/gzip children are killed on expiry | `21600` |
 | `SWEEP_HEAD_THREADS` | Parallel S3 `HEAD` requests used to compare LastModified / ETag / size of already-loaded files before a load | `16` |
+| `SWEEP_STAGING` | Default for `--staging`: `auto`, `cluster` or `temp` | `auto` |
+| `SWEEP_STAGING_MIN_MB` | Default for `--staging-min-mb` (compressed MB) | `256` |
 | `SWEEP_CONNECT_RETRIES` | Retries (exponential backoff) for connection-establishment failures only; statements that actually ran are never retried | `3` |
 | `AWS_DEFAULT_REGION` | AWS Region for S3 buckets | `us-east-2` |
 | `ORACLE_S3_BUCKET` | S3 URI for Oracle track flat files | `s3://your-migration-bucket/oracle-migration-qa/` |

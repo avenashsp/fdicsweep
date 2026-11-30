@@ -50,3 +50,42 @@ def test_dead_patch_commands_are_gone():
     out = subprocess.run([sys.executable, "sweep.py", "oracle", "--help"], cwd=sweep.BASE_DIR,
                          capture_output=True, text=True).stdout
     assert "patch" not in out
+
+
+# ---------------------------------------------------------------- staging flags and cleanup-stage (5.6.0)
+def _help(*args):
+    return subprocess.run([sys.executable, "sweep.py", *args, "--help"], cwd=sweep.BASE_DIR, capture_output=True, text=True).stdout
+
+
+def test_staging_flags_are_exposed_on_both_load_commands():
+    for track in ("oracle", "vsam"):
+        out = _help(track, "load-data")
+        assert "--staging" in out and "--staging-min-mb" in out and "sweep_stage" in out
+
+
+def test_cleanup_stage_command_parses():
+    out = _help("cleanup-stage")
+    assert "--dry-run" in out and "--lock-timeout" in out
+
+
+def test_staging_flag_beats_env_beats_default():
+    from sweep_loadpipe import staging_settings
+    assert staging_settings(None, None, env={}) == ("auto", 256.0)
+    assert staging_settings(None, None, env={"SWEEP_STAGING": "cluster", "SWEEP_STAGING_MIN_MB": "50"}) == ("cluster", 50.0)
+    assert staging_settings("temp", 10, env={"SWEEP_STAGING": "cluster", "SWEEP_STAGING_MIN_MB": "50"}) == ("temp", 10.0)
+
+
+def test_auto_staging_picks_cluster_only_from_the_threshold_up():
+    from sweep_loadpipe import choose_staging
+    assert [choose_staging("auto", 256, s)[0] for s in (0, 255.99, 256, 4600)] == ["temp", "temp", "cluster", "cluster"]
+
+
+def test_staging_flags_are_passed_through_to_the_step_modules():
+    out = subprocess.run([sys.executable, "-c", (
+        "import sweep, sys; sys.argv=['sweep.py','oracle','load-data','--staging','cluster','--staging-min-mb','100'];"
+        "sweep.run_or_bg=lambda n,c,b: print(' '.join(c)); sweep.main()")], cwd=sweep.BASE_DIR, capture_output=True, text=True)
+    assert "--staging cluster" in out.stdout and "--staging-min-mb 100.0" in out.stdout, out.stderr
+    out = subprocess.run([sys.executable, "-c", (
+        "import sweep, sys; sys.argv=['sweep.py','vsam','load-data','--staging','temp'];"
+        "sweep.run_or_bg=lambda n,c,b: print(' '.join(c)); sweep.main()")], cwd=sweep.BASE_DIR, capture_output=True, text=True)
+    assert "--staging temp" in out.stdout, out.stderr

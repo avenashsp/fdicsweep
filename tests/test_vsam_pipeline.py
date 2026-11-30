@@ -125,3 +125,64 @@ def test_vsam_row_with_two_not_null_violations_is_one_rejected_row(pg_db, tmp_pa
     res = v6.run_unit("kk", [_spec(p, 1, p.name)], 1, {"max_rejects": 0, "heads": {}, "replica": False}, {})
     assert res[0]["status"] == "SUCCESS", res[0]["error"]
     assert (res[0]["total_records"], res[0]["rows_loaded"], res[0]["rows_rejected"]) == (3, 1, 2)
+
+
+# ---------------------------------------------------------------- cluster staging (5.6.0)
+from pathlib import Path as _P                                      # noqa: E402
+from sweep_loadpipe import StageNames, choose_staging               # noqa: E402
+
+GOLDEN = _P(__file__).parent / "data" / "golden_vsam_unit_temp.sql"
+
+
+def _golden_unit(arbiter, n_files):
+    u = _unit(arbiter, n_files)
+    u["max_rejects"] = 5
+    for f in u["files"]:
+        f["size_mb"] = 1.0
+        f["snapshot_msg"] = "m"
+    return u
+
+
+def test_temp_mode_sql_is_byte_identical_to_the_pre_5_6_golden_file():
+    sql = build_unit_script(_golden_unit(["id"], 1)) + "\n-- keyless\n" + build_unit_script(_golden_unit([], 2))
+    assert sql == GOLDEN.read_text()
+
+
+def test_cluster_mode_raw_and_staged_tables_per_file_are_unlogged_and_dropped():
+    names = StageNames("cluster")
+    unit = _golden_unit([], 2)
+    unit["names"] = names
+    sql = build_unit_script(unit)
+    for i in (1, 2):
+        assert f'CREATE UNLOGGED TABLE "sweep_stage"."_raw{i}_{names.token}" (_row_no bigint GENERATED ALWAYS AS IDENTITY' in sql
+        assert f'CREATE UNLOGGED TABLE "sweep_stage"."_s{i}_{names.token}" AS SELECT' in sql
+    assert "CREATE TEMP TABLE _c " in sql and "CREATE TEMP TABLE _rej " in sql and "CREATE TEMP TABLE _route " in sql
+    assert not any("ON COMMIT" in ln for ln in sql.splitlines() if "UNLOGGED" in ln)
+    tail = sql[sql.rindex("DROP TABLE IF EXISTS"):]
+    assert all(f'"_{k}{i}_{names.token}"' in tail for k in ("raw", "s") for i in (1, 2)) and "COMMIT;" in tail
+    keyed = _golden_unit(["id"], 1)
+    keyed["names"] = names
+    assert f'CREATE UNLOGGED TABLE "sweep_stage"."_ex1_{names.token}" AS SELECT' in build_unit_script(keyed)
+
+
+def test_staging_threshold_uses_the_sum_of_the_group_file_sizes():
+    sizes = [100.0, 100.0, 100.0]                                   # three part files of one keyless table
+    assert choose_staging("auto", 256, 100.0)[0] == "temp"          # one file alone stays temp
+    assert choose_staging("auto", 256, sum(sizes))[0] == "cluster"  # the whole load is 300 MB
+
+
+@pytest.mark.integration
+def test_a_vsam_group_load_in_cluster_mode_matches_temp_mode_and_leaves_nothing(pg_db, tmp_path):
+    c.run_psql("CREATE SCHEMA IF NOT EXISTS bcs; CREATE SCHEMA IF NOT EXISTS sweep_stage; CREATE TABLE bcs.kk (a int, b text)")
+    p1, p2 = tmp_path / "f1.csv", tmp_path / "f2.csv"
+    p1.write_text("a,b\n1,x\n2,y\n")
+    p2.write_text("a,b\n3,z\n")
+    out = {}
+    for mode, min_mb in (("temp", 256), ("cluster", 256), ("auto", 0.00001)):
+        run = {"max_rejects": 0, "heads": {}, "replica": False, "staging": mode, "staging_min_mb": min_mb}
+        res = v6.run_unit("kk", [_spec(p1, 1, "f1.csv"), _spec(p2, 2, "f2.csv")], 1, run, {})
+        assert [r["status"] for r in res] == ["SUCCESS", "SUCCESS"], res[0]["error"]
+        out[mode] = (c.run_psql("SELECT string_agg(a || b, ',' ORDER BY a) FROM bcs.kk", tuples_only=True), [r["staging"] for r in res])
+    assert out["temp"][0] == out["cluster"][0] == out["auto"][0] == "1x,2y,3z"
+    assert out["temp"][1] == ["temp", "temp"] and out["cluster"][1] == ["cluster", "cluster"] and out["auto"][1] == ["cluster", "cluster"]
+    assert c.run_psql("SELECT count(*) FROM pg_class WHERE relnamespace = 'sweep_stage'::regnamespace AND relkind = 'r'", tuples_only=True) == "0"
