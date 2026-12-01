@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.7.0] - 2026-12-01
+
+VSAM data types, dates, Agiletic and step summaries. The Oracle track is unchanged.
+
+### Changed - column types (Step 01 mapping, Step 03 profile, Step 04 DDL, Step 06 load)
+- **Standard COBOL -> PostgreSQL mapping** (`common_copybook.sql_type`): `PIC X(n)`/`A(n)` -> `varchar(n)`; COMP-3 and zoned DISPLAY `S9(p)V9(s)` -> `numeric(p+s, s)` (so zoned integers are now `numeric(p,0)`, not `integer`/`bigint`; keys included); COMP / COMP-4 / COMP-5 / BINARY `S9(1-4)` -> `smallint`, `S9(5-9)` -> `integer`, `S9(10-18)` -> `bigint` (an unsigned 9-digit one -> `bigint`); COMP-1 -> `real`; COMP-2 -> `double precision`. `merge_type` keeps `numeric(p,0)`, picks the wider integer type and merges char / varchar.
+- **The data only decides:** date columns (below); `char(n)` vs `varchar(n)` for `PIC X(n)` (`char(n)` when every non-empty value has exactly n characters, otherwise `varchar(n)`); and widening - a value longer than n makes the column `varchar(longest + 4)`. **Removed:** the `YYYY-MM-DD` -> `date` / `YYYY_MM_DD` -> `varchar(10)` regex detection in any column and the "wrong type -> text" fallback (`TYPE_FALLBACK_TEXT`). A value of the wrong type is rejected as `BAD_VALUE` when loading and the column is counted under "columns with type issues". `bytea` is never inferred.
+- **Date columns -> `timestamp without time zone` (no `date` type anywhere).** A column is a date column when its table column or copybook field name has a `DATE` or `DT` word (`AUDIT_DT`, `ACCT_DATE_OPEN`, `TRANS_DATE`; word boundaries only). Step 03 checks ALL values (sentinels ignored) against `CYYMMDD` (C=0 -> 19YY, C=1 -> 20YY), `YYYYDDD`, `YYYYMMDD`, `YYMMDD` (00-49 -> 20YY, 50-99 -> 19YY), `YYYY_MM_DD`, `YYYY-MM-DD`, `YYYY/MM/DD`, `MM/DD/YYYY` and ISO timestamps (`YYYY-MM-DD HH:MM:SS[.ffffff]`, also with `T`); the one format that fits every usable value (`CYYMMDD` first when both 7-digit formats fit) is saved in the profile (`date_formats`) and Step 06 converts with it in SQL (`pg_temp.sw_iso`, `sw_ts_ok`, `sw_dsent` - kept in step with the Python rules by a test). Sentinels (all 0s or all 9s without separators: `000000`, `9999999`, `0000-00-00`, ...) load as NULL; `9999-12-31` stays a real date; any other invalid value is rejected (`BAD_VALUE`). A date-named column whose values do not fit one format (or have no usable value) keeps its standard copybook type and is listed as a type issue. New module `vsam/common_dates.py`.
+- **Agiletic = every other company:** all inference branches (Steps 03 and 04) and `infer_columns_from_df` are gone; types and keys come from copybooks. A file without a copybook gets text columns from its headers, no key (candidates are still only reported).
+- **`--rows N|all` (default all)** on `vsam inventory` (key-candidate sample, was a hard-coded 5,000) and `vsam type-gate` (was env `VSAM_ANALYZE_MAX_ROWS`).
+
+### Changed - primary keys
+- **Step 05 applies the primary keys** (`all_pk.sql`, idempotent; a key that cannot be applied is an error, exit code 1) and **Step 06 only loads data**: a table that lacks its key is an error ("run Step 05"). A table Step 06 has to create itself still gets its key.
+
+### Changed - step summaries (accurate, exactly these fields)
+- Every VSAM step 1-6 ends its log with the requested block: Step 1 copybooks / fields (real, filler) / keys (single, composite) / without keys; Step 2 files in S3 (all versions) / total size / mapped / not mapped / tables to be loaded per schema (every listed schema, also with 0); Step 3 files profiled / files with pk (candidate, copybook) / PK passed / PK failed / korg column / columns with type issues; Step 4 schemas / tables / pk generated; Step 5 schemas / tables / pk applied; Step 6 files (loaded, failed, skipped) and rows (inserted, updated, skipped = unchanged + duplicates, rejected) plus the cluster-staged count. Counts are taken from the actual results (Step 5 counts only this run's tables; Step 3's "korg column" no longer counts files without one; "PK failed" means a copybook key that failed, not "has no key"). A test runs steps 1-6 and checks the numbers.
+
+---
+
 ## [5.6.0] - 2026-11-30
 
 ### Changed - staging of big files (both Step 06 loaders)
@@ -107,7 +126,7 @@ Oracle Step 06 robust load release. The VSAM track is unchanged apart from the s
 ### Changed
 - `oracle_06_load_data.load_single_file` returns a `LoadOutcome` (status, rows, seconds, error + counts).
 - Staging temp tables live on instance-local storage, so size ~ file size; use `--fast-bulk` for very large initial loads.
-- Version 5.3.0; changelog renamed `CHANGELOG_v5.6.0.md`.
+- Version 5.3.0; changelog renamed `CHANGELOG_v5.7.0.md`.
 
 ---
 

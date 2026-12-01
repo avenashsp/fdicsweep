@@ -1,4 +1,4 @@
-# SWEEP CLI Command Reference - VSAM Migration Track (v5.6.0)
+# SWEEP CLI Command Reference - VSAM Migration Track (v5.7.0)
 
 Complete command reference for the **VSAM Migration Track** of the SWEEP Unified Data Migration Framework.
 
@@ -142,7 +142,7 @@ python3 sweep.py vsam inventory
 # Scan a custom S3 bucket prefix in background
 python3 sweep.py vsam inventory --s3 "s3://your-migration-bucket/vsam-flat-files/" --bg
 
-# Restrict discovery to a specific source company (e.g. FDIC or AGILETIC)
+# Restrict discovery to a specific source company (e.g. FDIC or SWP)
 python3 sweep.py vsam inventory --company FDIC
 
 # Name the table columns after the copybook instead of the S3 headers (default: --tbl-col headers)
@@ -165,11 +165,11 @@ python3 -m vsam.vsam_02_inventory --company FDIC
 Reads actual CSV data from S3 to verify candidate primary keys, profile data types using exact column headers from line 1 (`header=0`), and classify schema columns. Processes the single latest version per file:
 - **Sentinel & Blank Record Filtering**: Completely ignores and purges records where all column values are NULL, empty strings `""`, whitespace `'   '`, sentinel placeholder values (`"9"`, `"9999"`, `"9999-99-99"`, `"9999_99_99"`, `"999999"`), or literal nulls (`nan`, `none`, `null`). They are excluded from analysis, never counted in `rows_checked` or `rows_total`, and never evaluated for PK uniqueness or type errors. Files with only invalid/sentinel data rows are classified as **`EMPTY_NO_DATA`**.
 - **No Synthetic `col_1`/`col_2`**: Reads line 1 as headers (`header=0`) to map true column names directly.
-- **Regex Date Classification**: Classifies hyphen dates (`YYYY-MM-DD`) as PostgreSQL `DATE` and underscore dates (`YYYY_MM_DD`, sentinels `9999_99_99`) as `VARCHAR(10)` via regex profiling (zero hardcoded column names).
-- **Dynamic Varchar Auto-Widening**: Automatically widens varchar columns when actual data lengths exceed declared copybook widths (`varchar(max(declared, actual_max + 4))`).
+- **Standard types.** Types come from the copybook (Step 01 mapping): `PIC X(n)`/`A(n)` -> `varchar(n)`; COMP-3 (packed) and zoned DISPLAY `S9(p)V9(s)` -> `numeric(p+s, s)`; COMP/COMP-4/COMP-5/BINARY `S9(1-4)` -> `smallint`, `S9(5-9)` -> `integer`, `S9(10-18)` -> `bigint` (an unsigned 9-digit one -> `bigint`); COMP-1 -> `real`; COMP-2 -> `double precision`. Never float for decimals.
+- **The data only decides** (a) date columns, (b) `char(n)` vs `varchar(n)` for `PIC X(n)` - `char(n)` when every non-empty value has exactly n characters, otherwise `varchar(n)` - and (c) widening: a value longer than n makes the column `varchar(longest + 4)`. Wrong-type values in other columns are **not** turned into text: Step 06 rejects them (`BAD_VALUE`) and Step 03 counts the column under "columns with type issues".
+- **Date columns -> `timestamp without time zone` (never `date`).** A column is a date column when its name (table column or copybook field) has a `DATE` or `DT` word: `AUDIT_DT`, `ACCT_DATE_OPEN`, `TRANS_DATE` (word boundaries only - `DATETIME`, `UPDATED` are not). All values are checked, sentinels ignored, against these formats; the first format that fits **every** value is stored in the profile (`date_formats`) and Step 06 converts with it: `CYYMMDD` (C=0 -> 19YY, C=1 -> 20YY), `YYYYDDD`, `YYYYMMDD`, `YYMMDD` (00-49 -> 20YY, 50-99 -> 19YY), `YYYY_MM_DD`, `YYYY-MM-DD`, `YYYY/MM/DD`, `MM/DD/YYYY` and ISO timestamps `YYYY-MM-DD HH:MM:SS[.ffffff]` (also with `T`). When both 7-digit formats fit, `CYYMMDD` wins. Sentinels (all 0s or all 9s once separators are removed: `000000`, `9999999`, `0000-00-00`, `99/99/9999` ...) load as NULL; `9999-12-31` is a real date and is kept. If any value is not valid in one single format (or the column has no usable value), the column keeps its standard copybook type.
 - **Korg / Schema Column Extraction**:
   - Extracted directly from the `korg` column in the `copybook_mapping` sheet of `vsam_master_mapping.xlsx`.
-  - For `AGILETIC` source company: auto-detects schema/key columns in positional order if no copybook mapping is provided.
   - Fallback universal regex detection if korg is not declared in mapping sheet (checks for column names ending in `org`, `korg`, `bank`, `nbr`, `no`).
 - **Missing Mapping Indicators**: If copybook mapping or korg mapping is blank in the mapping sheet, the report outputs **`NO_COPYBOOK`** and **`NO_KORG`** respectively.
 - **Schema Column to PK Relationship (`schema_col_is_pk`)**: Classifies relationship as `SOLE_PK`, `COMPOSITE_PK_PART`, `NOT_IN_PK`, or `NO_SCHEMA_COL`.
@@ -193,7 +193,7 @@ python3 -m vsam.vsam_03_type_gate --workers 4
   - `vsam/outputs/vsam_03_type_gate.json` and `vsam_03_type_gate_status.csv`: type profiling results, PK candidates, schema routing metadata and column definitions.
   - `vsam/reports/<db>_vsam_03_type_gate_report_<timestamp>.xlsx`: sheets `TypeGateSummary` (11 columns: `S3 file name`, `source key`, `schema`, `copybook`, `table`, `has PK?`, `PK Columns`, `is PK valid`, `has schema_col?`, `schema_col`, `Full S3 URI`), `GateSummary`, `PKVerification`, `SchemaColumnDetect`, `TypeIssues`.
   - A source that fails to profile is recorded as `BLOCKED` with the error text; the step itself still completes.
-  - Types come from the Step 02 column map. A column whose values do not fit its copybook type (for example a header matched to the wrong numeric column) is loaded as `text` instead of turning the values into NULL; the report lists `TYPE_FALLBACK_TEXT`.
+  - Types come from the Step 02 column map (copybook types). A value that does not fit its column type is rejected when loading (`BAD_VALUE`); the column is not turned into text.
   - Keys found by positional discovery are reported as `KEY_CANDIDATE_NOT_APPLIED` and are never applied.
 
 ---
@@ -205,7 +205,7 @@ Generates consolidated and per-schema PostgreSQL DDL inside `vsam/outputs/gen_dd
 - Per-schema files: `<schema>.sql` and `<schema>_pk.sql`.
 - Provisions the fallback **`bcs` schema** alongside all company-specific schemas.
 - **Duplicate Column Deduplication**: `build_table_ddl()` deduplicates columns (first occurrence wins). If a copybook defines the same field twice (e.g. `REDEFINES`), only the first occurrence is emitted and a WARNING is logged. Data columns matching any of the 6 native audit column names are automatically de-duplicated.
-- **AGILETIC Source Company Handling**: For `AGILETIC` sources, column names and datatypes are directly inferred from the S3 bucket CSV files and data. Key columns are retrieved from the mapped copybook, or auto-detected in positional order if no copybook is present.
+- **No special company handling**: AGILETIC is treated like every other source - copybook types and keys; a file without a copybook gets text columns and no key.
 
 ```bash
 # Generate DDL scripts in vsam/outputs/gen_ddl/
@@ -229,8 +229,8 @@ python3 -m vsam.vsam_04_generate_ddl --execute
 
 ---
 
-### Step 05: Apply Table DDL (`apply-ddl`)
-Deploys `sweep_meta.sql` (`sweep_ctl` and `sweep_meta` control schemas) and provisions all target schemas and bare tables in PostgreSQL from `vsam/outputs/gen_ddl/all_tables.sql`.
+### Step 05: Apply the Target DDL - Tables and Primary Keys (`apply-ddl`)
+Deploys `sweep_meta.sql` (`sweep_ctl`, `sweep_meta`, `sweep_stage`), provisions all target schemas and tables from `vsam/outputs/gen_ddl/all_tables.sql` and then **applies the primary keys** from `all_pk.sql` (copybook KEY group / `korg_overrides`). Keys are applied only where a table has none (re-runs are safe); on Day-1 the tables are empty so they always apply, and a key that cannot be applied to a table that already holds rows (duplicates) is an error (exit code 1). Step 06 only loads data. The step ends with the counts: schemas, tables and keys applied.
 
 ```bash
 # Apply table DDL across all schemas
@@ -265,7 +265,7 @@ Per file, inside one `BEGIN ... COMMIT`:
 5. row-count check `read = inserted + updated + unchanged + rejected + duplicates`, otherwise the file rolls back;
 6. rejected rows go to `sweep_ctl.load_rejects`, the `sweep_ctl.load_log` rows (with the S3 metadata) are written, `COMMIT`.
 
-**Keys.** Only a primary key from the copybook KEY group (every key column an ACCEPTED match) or from `korg_overrides` is applied - never a guessed one. The key is applied to the destination tables before the load; if it cannot be applied (for example duplicates in the data, or key columns missing from the file) that is an **error**: the source is not loaded (Step 03 reports `PK_ERROR`, Step 06 fails the file). A file without a copybook is loaded **without** a key.
+**Keys.** Only a primary key from the copybook KEY group (every key column an ACCEPTED match) or from `korg_overrides` is used - never a guessed one. **Step 05 applies it**; Step 06 only loads data and fails a file whose table lacks its key ("run Step 05"). If the data makes the key impossible (duplicates, or key columns missing from the file) that is an **error**: the source is not loaded (Step 03 reports `PK_ERROR`, Step 06 fails the file). A file without a copybook is loaded **without** a key.
 
 **Keyed tables** are upserted: `INSERT ... ON CONFLICT (key) DO UPDATE ... WHERE (table columns) IS DISTINCT FROM (file columns)`, so only rows that actually differ are updated (`inserted`, `updated`, `unchanged` are counted separately). Rows missing from a newer snapshot are **never deleted**.
 

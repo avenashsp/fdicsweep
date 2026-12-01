@@ -86,8 +86,9 @@ def test_headers_map_to_copybook_types_and_snapshots_replace_keyless_tables(repo
     cols = q("SELECT string_agg(column_name || ':' || data_type, ',' ORDER BY ordinal_position) FROM information_schema.columns "
              "WHERE table_schema = 'bss01104' AND table_name = 'stg_achfile_v' AND column_name NOT IN "
              "('createddate','createdby','modifieddate','modifiedby','createddate_m','createdby_m')")
-    assert cols == ("status_code:character varying,b_korg:integer,amount:numeric,account_number:integer,"
-                    "effective_date:date,extra_note:text")                  # header names, copybook / data types
+    assert cols == ("status_code:character,b_korg:numeric,amount:numeric,account_number:numeric,"
+                    "effective_date:timestamp without time zone,extra_note:text")   # header names; copybook types (X(1) with 1-char values -> char,
+                                                                                    # zoned 9(n) -> numeric, date-named column -> timestamp)
     assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "20"
     import openpyxl
     report = sorted((repo_dir / "vsam" / "reports").glob("*vsam_06_load_data_report*.xlsx"))[-1]
@@ -138,17 +139,41 @@ def test_tbl_col_copybook_names_the_columns_after_the_copybook(repo):
     assert q("SELECT count(*) FROM bss01104.stg_achfile_v WHERE ach_amt IS NULL OR ach_eff_dt IS NULL") == "0"   # data followed the mapping
 
 
-def test_wrong_copybook_type_falls_back_to_text_instead_of_nulling_data(repo):
+def test_wrong_type_value_is_rejected_the_column_keeps_its_copybook_type(repo):
     repo_dir, data, env = repo
-    # 'amount' holds text although its copybook match is numeric -> must load as text, values preserved
+    # 'amount' holds text although its copybook match is numeric: the column stays numeric, the row is rejected (BAD_VALUE)
     write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv",
               ["status_code", "b_korg", "amount", "account_number", "effective_date"],
               [["A", "104", "n/a", 1, "2024-01-01"], ["A", "112", "12.50", 2, "2024-01-01"]])
-    run_steps(repo_dir, env, STEPS)
+    run_steps(repo_dir, env, STEPS[:6])
     assert q("SELECT data_type FROM information_schema.columns WHERE table_schema = 'bss01104' AND table_name = 'stg_achfile_v' "
-             "AND column_name = 'amount'") == "text"
-    assert q("SELECT string_agg(amount, ',' ORDER BY amount) FROM (SELECT amount FROM bss01104.stg_achfile_v UNION ALL "
-             "SELECT amount FROM bss01112.stg_achfile_v) x") == "12.50,n/a"
+             "AND column_name = 'amount'") == "numeric"
+    assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "0" and q("SELECT count(*) FROM bss01112.stg_achfile_v") == "1"
+    assert q("SELECT reason || ': ' || detail FROM sweep_ctl.load_rejects WHERE target_table = 'stg_achfile_v'") == "BAD_VALUE: amount = 'n/a'"
+
+
+def test_date_named_columns_become_timestamps_with_sentinels_as_null(repo):
+    repo_dir, data, env = repo
+    # effective_date is X(10) in the copybook but date-named: CYYMMDD values (C=1 -> 20YY), a 0s sentinel -> NULL
+    write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv", HDR, [
+        ["A", "104", "1.5", "1001", "1240101", "n"], ["A", "104", "2.5", "1002", "1240229", "n"],
+        ["A", "104", "3.5", "1003", "0000000", "n"], ["A", "104", "4.5", "1004", "0991231", "n"]])
+    run_steps(repo_dir, env, STEPS[:6])
+    assert q("SELECT data_type FROM information_schema.columns WHERE table_schema = 'bss01104' AND table_name = 'stg_achfile_v' "
+             "AND column_name = 'effective_date'") == "timestamp without time zone"
+    assert q("SELECT string_agg(coalesce(effective_date::text, 'NULL'), ',' ORDER BY account_number) FROM bss01104.stg_achfile_v") == \
+        "2024-01-01 00:00:00,2024-02-29 00:00:00,NULL,1999-12-31 00:00:00"
+    assert q("SELECT count(*) FROM sweep_ctl.load_rejects") == "0"
+
+
+def test_a_date_column_with_an_unlisted_format_keeps_its_copybook_type(repo):
+    repo_dir, data, env = repo
+    write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv", HDR, [
+        ["A", "104", "1.5", "1001", "Jan 1 2024", "n"], ["A", "104", "2.5", "1002", "2024-02-02", "n"]])
+    run_steps(repo_dir, env, STEPS[:6])
+    assert q("SELECT data_type FROM information_schema.columns WHERE table_schema = 'bss01104' AND table_name = 'stg_achfile_v' "
+             "AND column_name = 'effective_date'") == "character"       # X(10), every value 10 characters -> char(10)
+    assert q("SELECT string_agg(effective_date, ',' ORDER BY account_number) FROM bss01104.stg_achfile_v") == "Jan 1 2024,2024-02-02"
 
 
 def test_guessed_keys_are_reported_but_not_applied(repo):
@@ -203,7 +228,7 @@ def test_bad_rows_are_rejected_valid_rows_load_and_9999_dates_are_kept(repo):
     ])
     run_steps(repo_dir, env, STEPS[1:6])
     assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "1"
-    assert q("SELECT effective_date::text FROM bss01112.stg_achfile_v WHERE account_number = 1002") == "9999-12-31"
+    assert q("SELECT effective_date::text FROM bss01112.stg_achfile_v WHERE account_number = 1002") == "9999-12-31 00:00:00"
     reasons = q("SELECT string_agg(reason || '=' || n, ',' ORDER BY reason) FROM (SELECT reason, count(*) n FROM sweep_ctl.load_rejects "
                 "WHERE target_table = 'stg_achfile_v' GROUP BY reason) x")
     assert reasons == "ALL_NULL=1,BAD_VALUE=1,PK_BLANK=1,PK_SENTINEL=1"
@@ -272,3 +297,58 @@ def test_a_copybook_key_that_cannot_be_applied_is_an_error(repo):
     assert r.returncode != 0
     assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "0"
     assert "cannot be applied" in r.stdout + r.stderr
+
+
+def run_steps_collect(repo_dir, env, names, *extra):
+    out = {}
+    for name in names:
+        args = [sys.executable, "-m", f"vsam.{name}"] + (list(extra) if name == "vsam_02_inventory" else [])
+        r = subprocess.run(args, cwd=repo_dir, env=env, capture_output=True, text=True, timeout=300)
+        assert r.returncode == 0, f"{name} failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
+        out[name] = r.stdout
+    return out
+
+
+def summary_of(stdout):
+    """{label: value} of the SUMMARY block of a step log (headings are skipped)."""
+    block = stdout[stdout.rindex("SUMMARY - "):]
+    vals = {}
+    for line in block.splitlines()[2:]:
+        import re
+        if re.search(r" \.{2,} ", line):
+            label, _, value = line.strip().rpartition(" ")
+            vals[label.rstrip(". ").strip()] = value
+    return vals
+
+
+def test_step_summaries_show_the_requested_fields_with_accurate_values(repo):
+    repo_dir, data, env = repo
+    write_snapshot(data, "20240101", "A", range(1, 41), "x", 20)
+    out = run_steps_collect(repo_dir, env, STEPS[:6])
+    s1, s2, s3, s4, s5, s6 = (summary_of(out[n]) for n in STEPS[:6])
+    # STEP 1: one copybook, 6 fields (5 real + 1 filler), a composite key (ACH-KEY group)
+    assert (s1["copybooks in inputs"], s1["total fields"], s1["- real"], s1["- filler"]) == ("1", "6", "5", "1")
+    assert (s1["copybooks with keys"], s1["- single"], s1["- composite"], s1["copybooks without keys"]) == ("1", "0", "1", "0")
+    # STEP 2: two files, both mapped; tables per schema, every listed schema is shown even with 0
+    assert (s2["files in S3"], s2["files mapped"], s2["files not mapped"]) == ("2", "2", "0")
+    assert s2["total file size"] and int(s2["total tables to be loaded with data"]) == 3
+    for sch in ("bcs", "bss00098", "bss01001", "bss01104", "bss01105", "bss01108", "bss01110", "bss01112", "bss01115", "bss01116", "bss01120"):
+        assert f"- {sch}" in s2, sch
+    import pandas as pd
+    lm = pd.read_csv(repo_dir / "vsam" / "outputs" / "vsam_02_load_matrix.csv", dtype=str)
+    per_schema = lm[["target_schema", "target_table"]].drop_duplicates().groupby("target_schema").size().to_dict()
+    for sch in ("bcs", "bss00098", "bss01001", "bss01104", "bss01105", "bss01108", "bss01110", "bss01112", "bss01115", "bss01116", "bss01120"):
+        assert s2[f"- {sch}"] == str(per_schema.get(sch, 0)), (sch, per_schema)
+    assert s2["- bss01104"] == "1" and s2["- bss01105"] == "0"
+    # STEP 3: ACHFILE has a copybook key (valid), BCSXREF only a reported candidate
+    assert (s3["files profiled"], s3["files with pk"], s3["- copybook pk"], s3["- candidate pk"]) == ("2", "2", "1", "1")
+    assert (s3["PK passed files"], s3["PK failed files"], s3["files with korg col"], s3["columns with type issues"]) == ("1", "0", "1", "0")
+    # STEP 4 / 5: what was generated is what was applied (tables in every active schema + bcs, keys on the ACHFILE copies)
+    assert s4["tables generated"] == s5["tables applied"] and s4["schemas generated"] == s5["schemas applied"]
+    assert s4["pk generated"] == s5["pk applied"] and int(s5["pk applied"]) >= 1
+    # STEP 6: files and rows add up
+    assert (s6["total s3 files"], s6["- loaded"], s6["- failed"]) == ("2", "2", "0")
+    assert int(s6["total rows"]) == int(s6["- inserted"]) + int(s6["- updated"]) + int(s6["- rejected"]) + int(s6["- skipped"]) == 60
+    assert (s6["- inserted"], s6["- rejected"]) == ("60", "0")
+    # Step 5 applied the keys: Step 06 only loads data
+    assert q("SELECT count(*) FROM pg_index WHERE indrelid = 'bss01104.stg_achfile_v'::regclass AND indisprimary") == "1"

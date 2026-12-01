@@ -22,6 +22,7 @@ from collections import defaultdict
 import pandas as pd
 
 from sweep_common import (
+    format_size_actual,
     log_summary,
     VSAM_REPORTS_DIR,
     VSAM_S3_BUCKET,
@@ -66,6 +67,9 @@ from vsam.vsam_common import (
 from sweep_s3meta import canon_etag, canon_time
 
 logger = get_logger("vsam_02_inventory", "vsam_02_inventory")
+
+# schemas listed in the Step 02 summary (even with 0 tables); any other schema found in the load matrix is added
+SUMMARY_SCHEMAS = ["bcs", "bss00098", "bss01001", "bss01104", "bss01105", "bss01108", "bss01110", "bss01112", "bss01115", "bss01116", "bss01120"]
 
 
 def discover_s3_files(s3_uri, folders):
@@ -335,9 +339,15 @@ def main():
                         help="Table column names: 'headers' = S3 file headers (default, or VSAM_TBL_COL env) or "
                              "'copybook' = names of the mapped copybook columns. Datatypes always come from the "
                              "mapped copybook column.")
+    parser.add_argument("--rows", default="all", metavar="N|all",
+                        help="Rows of a local file used to look for key CANDIDATES (reported only, never applied): all (default) or a number")
     parser.add_argument("--bg", action="store_true", help="Run in background")
     args = parser.parse_args()
     tbl_col = resolve_tbl_col(args.tbl_col)
+    try:
+        cand_rows = None if str(args.rows).strip().lower() == "all" else int(args.rows)
+    except ValueError:
+        parser.error("--rows must be 'all' or a number")
 
     filter_companies = [c.strip().upper() for c in args.company.split(",")] if args.company else None
 
@@ -363,6 +373,8 @@ def main():
     inv = []
     loads = []
     latest_headers_records = []
+    group_stats = defaultdict(lambda: [0, 0])      # (token, source) -> [files in S3 (all versions), bytes]
+    unparsed_stats = [0, 0]                        # files whose name does not parse -> [files, bytes]
 
     # 1. Discover folders dynamically
     folders = get_vsam_folders(args.s3)
@@ -390,6 +402,8 @@ def main():
             if parsed:
                 g_tok, g_src, _ = parsed
                 groups[(g_tok.upper(), g_src.upper())].append(p)
+                group_stats[(g_tok.upper(), g_src.upper())][0] += 1
+                group_stats[(g_tok.upper(), g_src.upper())][1] += p.stat().st_size
 
         logger.info(f"Analyzing {len(groups)} logical source table(s)...")
 
@@ -482,6 +496,8 @@ def main():
             issues = []
             parsed = parse_filename(p.name)
             if not parsed:
+                unparsed_stats[0] += 1
+                unparsed_stats[1] += p.stat().st_size
                 inv.append({
                     "folder": folder, "s3_filename": p.name, "full_path": str(p),
                     "company_token": "", "source_company": "", "source_filename": "",
@@ -622,7 +638,7 @@ def main():
                     # Auto-discovery is only a suggestion: it can pick a wrong or unstable key.
                     try:
                         d = delim_for(str(p))
-                        sample_df = pd.read_csv(p, sep=d, nrows=5000, header=0, dtype=str)
+                        sample_df = pd.read_csv(p, sep=d, nrows=cand_rows, header=0, dtype=str)
                         sample_df.columns = make_columns_unique(sample_df.columns)
                         sample_df = filter_invalid_rows(sample_df)
                         candidate_keys = find_unique_key_columns_sequential(sample_df, max_cols=8)
@@ -827,13 +843,34 @@ def main():
     logger.info(f"Output CSVs : {OUT / 'vsam_02_inventory.csv'}, {OUT / 'vsam_02_load_matrix.csv'}, {OUT / 'vsam_02_latest_file_headers.csv'}")
     logger.info(f"Excel Report: {report_file}")
 
-    log_summary(logger, Path(__file__).name, [
-        ('files discovered', len(df)),
-        ('ready to load', sum(1 for r in inv if r['mapping_status'] == 'READY')),
-        ('review / unmapped', sum(1 for r in inv if r['mapping_status'] != 'READY')),
-        ('target table loads planned', len(lm)),
-        ('total volume (MB)', round(df['file_size_mb'].sum(), 2) if not df.empty and 'file_size_mb' in df.columns else 0),
-    ])
+    # accurate counts: every version of a file counts (the inventory itself keeps the newest version per source)
+    seen_groups = set()                                 # a group is counted once however many rows it has
+    n_files = unparsed_stats[0]
+    n_bytes = unparsed_stats[1]
+    n_mapped = 0
+    for r in inv:
+        key = (str(r.get("company_token", "")).upper(), str(r.get("source_filename", "")).upper())
+        if key in group_stats and key not in seen_groups:
+            seen_groups.add(key)
+            versions, size = group_stats[key]
+            n_files += versions
+            n_bytes += size
+            if r.get("mapping_status") == "READY":
+                n_mapped += versions
+    tables_by_schema = defaultdict(set)
+    if not lm.empty:
+        for sch, tbl in lm[["target_schema", "target_table"]].drop_duplicates().itertuples(index=False):
+            tables_by_schema[str(sch).lower()].add(str(tbl).lower())
+    schema_order = [x for x in SUMMARY_SCHEMAS] + sorted(x for x in tables_by_schema if x not in SUMMARY_SCHEMAS)
+    items = [
+        "STEP 2:",
+        ("files in S3", n_files),
+        ("total file size", format_size_actual(n_bytes / (1024 ** 2))),
+        ("files mapped", n_mapped),
+        ("files not mapped", n_files - n_mapped),
+        ("total tables to be loaded with data", sum(len(v) for v in tables_by_schema.values())),
+    ] + [(f"  - {sch}", len(tables_by_schema.get(sch, ()))) for sch in schema_order]
+    log_summary(logger, Path(__file__).name, items)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ def test_fixed_format_with_sequence_numbers_and_change_tags():
     assert [x["col_name"] for x in f if x["is_key"]] == ["mxsopto_agile_bank", "mxsopto_broker_account"]
     assert f[-1]["is_filler"] and not f[-1]["is_key"]
     types = {x["field_name"]: x["sql_type"] for x in f}
-    assert types["MXSOPTO-AGILE-BANK"] == "integer" and types["MXSOPTO-BROKER-ACCOUNT"] == "varchar(12)"
+    assert types["MXSOPTO-AGILE-BANK"] == "numeric(4,0)" and types["MXSOPTO-BROKER-ACCOUNT"] == "varchar(12)"
 
 
 def test_pseudo_text_names_comp3_and_digit_leading_fields():
@@ -34,7 +34,7 @@ def test_pseudo_text_names_comp3_and_digit_leading_fields():
     assert by["USA090-KORG"]["usage"] == "COMP-3"
     assert by["USA090-06BALCUR"]["sql_type"] == "numeric(15,2)"
     assert by["USA090-06DIVENP"]["sql_type"] == "numeric(13,5)"
-    assert by["USA090-KAACCOUNT"]["sql_type"] == "bigint"
+    assert by["USA090-KAACCOUNT"]["sql_type"] == "numeric(18,0)"        # packed decimal: never an integer type
     assert ":" not in "".join(by)
 
 
@@ -83,3 +83,24 @@ def test_comments_banners_and_inline_comments_are_dropped():
 
 def test_unwrap_pseudo_text():
     assert unwrap_pseudo_text(":NEXT-MODEL:-KEY") == "NEXT-MODEL-KEY"
+
+
+@pytest.mark.parametrize("pic,usage,expected", [
+    ("X(10)", "", "varchar(10)"), ("A(3)", "", "varchar(3)"),
+    ("S9(7)V99", "COMP-3", "numeric(9,2)"), ("S9(7)V99", "PACKED-DECIMAL", "numeric(9,2)"),
+    ("9(4)", "", "numeric(4,0)"), ("S9(5)V9(2)", "", "numeric(7,2)"),                   # zoned decimal (display)
+    ("S9(4)", "COMP", "smallint"), ("S9(1)", "COMP-4", "smallint"), ("S9(5)", "BINARY", "integer"), ("S9(9)", "COMP", "integer"),
+    ("9(9)", "COMP", "bigint"),                                                           # unsigned 9 digits can exceed 2,147,483,647
+    ("S9(10)", "COMP", "bigint"), ("S9(18)", "COMP-5", "bigint"), ("S9(19)", "COMP", "numeric(19,0)"),
+    ("", "COMP-1", "real"), ("", "COMP-2", "double precision"),
+])
+def test_standard_cobol_to_postgres_type_mapping(pic, usage, expected):
+    from vsam.common_copybook import sql_type
+    assert sql_type(pic, usage) == expected
+
+
+def test_merging_shared_table_types_keeps_decimals_and_widens():
+    from vsam.common_copybook import merge_type
+    assert merge_type("numeric(9,0)", "numeric(12,0)") == "numeric(12,0)"
+    assert merge_type("smallint", "integer") == "integer" and merge_type("integer", "bigint") == "bigint"
+    assert merge_type("char(3)", "varchar(8)") == "varchar(8)"

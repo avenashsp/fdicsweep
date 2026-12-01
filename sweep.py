@@ -480,6 +480,7 @@ def handle_vsam(args):
         if getattr(args, "s3", None): c.extend(["--s3", args.s3])
         if getattr(args, "company", None): c.extend(["--company", args.company])
         if getattr(args, "tbl_col", None): c.extend(["--tbl-col", args.tbl_col])
+        if getattr(args, "rows", None): c.extend(["--rows", str(args.rows)])
         run_or_bg("vsam_02_inventory", c, getattr(args, "bg", False))
 
     # Step 03: Type Gate - PK verification & schema col detection
@@ -487,6 +488,7 @@ def handle_vsam(args):
         c = step("vsam", "vsam_03_type_gate")
         if getattr(args, "workers", None): c.extend(["--workers", str(args.workers)])
         if getattr(args, "company", None): c.extend(["--company", args.company])
+        if getattr(args, "rows", None): c.extend(["--rows", str(args.rows)])
         run_or_bg("vsam_03_type_gate", c, getattr(args, "bg", False))
 
     # Step 04: Generate DDL (pre_load + post_load)
@@ -686,11 +688,13 @@ def main():
     v_inv.add_argument("--s3", help="Target S3 prefix")
     v_inv.add_argument("--company", help="Comma-separated companies")
     v_inv.add_argument("--tbl-col", choices=["headers", "copybook"], help="Table column names: S3 file headers (default) or mapped copybook column names")
+    v_inv.add_argument("--rows", default=None, metavar="N|all", help="Rows of a local file used to look for key candidates (default: all)")
     v_inv.add_argument("--bg", action="store_true", help="Run in background")
 
     v_gate = v_sub.add_parser("type-gate", aliases=["gate"], help="Step 03: PK uniqueness verification & schema column detection")
     v_gate.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel workers")
     v_gate.add_argument("--company", help="Comma-separated company tokens to filter")
+    v_gate.add_argument("--rows", default=None, metavar="N|all", help="Rows of each file to profile - key uniqueness, date formats, char/varchar (default: all)")
     v_gate.add_argument("--bg", action="store_true", help="Run in background")
 
     v_ddl = v_sub.add_parser("gen-ddl", aliases=["ddl"], help="Step 04: Generate DDL (tables + PK in gen_ddl)")

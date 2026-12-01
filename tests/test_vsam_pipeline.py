@@ -186,3 +186,14 @@ def test_a_vsam_group_load_in_cluster_mode_matches_temp_mode_and_leaves_nothing(
     assert out["temp"][0] == out["cluster"][0] == out["auto"][0] == "1x,2y,3z"
     assert out["temp"][1] == ["temp", "temp"] and out["cluster"][1] == ["cluster", "cluster"] and out["auto"][1] == ["cluster", "cluster"]
     assert c.run_psql("SELECT count(*) FROM pg_class WHERE relnamespace = 'sweep_stage'::regnamespace AND relkind = 'r'", tuples_only=True) == "0"
+
+
+@pytest.mark.integration
+def test_step_06_only_loads_data_a_missing_key_is_an_error_pointing_to_step_05(pg_db):
+    c.run_psql("CREATE SCHEMA IF NOT EXISTS bcs; CREATE TABLE bcs.kq (a int NOT NULL, b text)")
+    spec = {"route_col": None, "expected_key": ["a"], "columns_meta": [{"col_name": "a", "sql_type": "integer"}]}
+    with pytest.raises(RuntimeError, match="Step 05"):
+        v6.resolve_table("kq", [spec])
+    assert c.run_psql("SELECT count(*) FROM pg_index WHERE indrelid = 'bcs.kq'::regclass AND indisprimary", tuples_only=True) == "0"
+    c.run_psql("ALTER TABLE bcs.kq ADD CONSTRAINT pk_kq PRIMARY KEY (a)")                 # what Step 05 does
+    assert v6.resolve_table("kq", [spec])["arbiter"] == ["a"]

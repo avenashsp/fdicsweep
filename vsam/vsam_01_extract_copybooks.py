@@ -174,12 +174,25 @@ def main():
     })
     logger.info(f"Excel Report: {report_file}")
 
-    log_summary(logger, Path(__file__).name, [
-        ('copybooks processed', len(summary_rows)),
-        ('total fields extracted', len(all_rows)),
-        ('copybooks with keys', sum(1 for r in summary_rows if r['key_type'] not in ('NONE','ERROR'))),
-        ('composite keys', sum(1 for r in summary_rows if 'COMPOSITE' in r['key_type'])),
-    ])
+    ok_rows = [r for r in summary_rows if r["key_type"] != "ERROR"]
+    n_real = sum(r["key_fields"] + r["data_fields"] for r in ok_rows)
+    n_filler = sum(r["filler_fields"] for r in ok_rows)
+    n_single = sum(1 for r in ok_rows if r["key_type"] == "SINGLE")
+    n_composite = sum(1 for r in ok_rows if r["key_type"].startswith("COMPOSITE"))
+    summary_items = [
+        "STEP 1:",
+        ("copybooks in inputs", len(cb_files)),
+        ("total fields", n_real + n_filler),
+        ("  - real", n_real),
+        ("  - filler", n_filler),
+        ("copybooks with keys", n_single + n_composite),
+        ("  - single", n_single),
+        ("  - composite", n_composite),
+        ("copybooks without keys", sum(1 for r in ok_rows if r["key_type"] == "NONE")),
+    ]
+    if len(ok_rows) != len(cb_files):
+        summary_items.append(("copybooks that failed to parse", len(cb_files) - len(ok_rows)))
+    log_summary(logger, Path(__file__).name, summary_items)
 
     # Any copybook that failed to parse leaves downstream DDL/type mapping incomplete.
     failed = [r["copybook_file"] for r in summary_rows if r["key_type"] == "ERROR"]

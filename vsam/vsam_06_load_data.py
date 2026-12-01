@@ -7,8 +7,8 @@ Streams VSAM flat files from S3 into PostgreSQL with the SAME workflow as the Or
 bulk \\copy, set-based validation in SQL, one transaction per file (see vsam/vsam_06_pipeline.py).
 
   1. Keys: only a primary key from the copybook KEY group (every key column reliably mapped) or from
-     korg_overrides is applied - never a guessed one. A key that cannot be applied is an ERROR. A table without
-     a known key is loaded keyless and REPLACED by each new snapshot.
+     korg_overrides is used - never a guessed one. Step 05 applies it; this step only loads data (a table that lacks
+     its key is an ERROR). A table without a known key is loaded keyless and REPLACED by each new snapshot.
   2. Latest file version per (company, source file) only; VSAM files are full snapshots.
   3. Schema routing: the korg column's last 3 digits select the active schema, anything else goes to `bcs`.
   4. Bad rows are rejected (BAD_VALUE, NOT_NULL, PK_BLANK, PK_SENTINEL, ALL_NULL) and listed in
@@ -253,6 +253,7 @@ def prepare_file(task, tg_prof, cb_meta, index, worker_id, snapshot_msg=""):
         "size_bytes": int(size_mb * 1024 * 1024), "size_mb": size_mb, "worker_id": worker_id,
         "snapshot_msg": snapshot_msg or f"source={source_key};snapshot={task.get('version_date', '')}",
         "expected_key": tg_key, "pk_error": tg.get("pk_error", ""), "s3_meta": None, "has_schema_col": has_schema_col,
+        "date_formats": tg.get("date_formats") or {},
     }
 
 
@@ -282,25 +283,31 @@ def table_has_rows(schema, table):
 
 def resolve_table(table, specs):
     """
-    Creates missing destination tables, applies the expected primary key and returns
-    {dests, cols, arbiter ([] = keyless), has_data}. A key that cannot be applied is an error.
+    Returns {dests, cols, arbiter ([] = keyless), has_data}. Step 06 only loads data: the primary key was applied by
+    Step 05. A table that is missing is created here as a safety net (with its key); an existing table that lacks the
+    expected key is an error - run Step 05 (apply-ddl) first.
     """
     dests = destinations(specs)
+    expected = next((s["expected_key"] for s in specs if s["expected_key"]), [])
+    pk_sql = f"ADD CONSTRAINT {q('pk_' + table)} PRIMARY KEY ({', '.join(q(k) for k in expected)})" if expected else ""
+    created = set()
     for d in dests:
         if not check_table_exists(d, table):
             pre_sql, _ = build_table_ddl(d, table, specs[0]["columns_meta"], [])
             run_psql(f"CREATE SCHEMA IF NOT EXISTS {q(d)};\n{pre_sql}")
+            created.add(d)
             logger.info(f"Provisioned table {d}.{table} on the fly.")
-    expected = next((s["expected_key"] for s in specs if s["expected_key"]), [])
     pk = []
     for d in dests:
         d_pk = live_pk(d, table)
         if expected and not d_pk:
+            if d not in created:
+                raise RuntimeError(f"Primary key ({', '.join(expected)}) is not applied on {d}.{table}: run Step 05 (apply-ddl) "
+                                   f"first - Step 06 only loads data.")
             try:
-                run_psql(f"ALTER TABLE {q(d)}.{q(table)} ADD CONSTRAINT {q('pk_' + table)} PRIMARY KEY ({', '.join(q(k) for k in expected)});")
+                run_psql(f"ALTER TABLE {q(d)}.{q(table)} {pk_sql};")
             except RuntimeError as e:
-                raise RuntimeError(clip_error(f"Primary key ({', '.join(expected)}) from the copybook cannot be applied to {d}.{table}: {e}"))
-            logger.info(f"Applied primary key ({', '.join(expected)}) to {d}.{table}")
+                raise RuntimeError(clip_error(f"Primary key ({', '.join(expected)}) cannot be applied to the new table {d}.{table}: {e}"))
             d_pk = live_pk(d, table)
         pk = pk or d_pk
     cols = load_table_meta(dests[0], table)["columns"]
@@ -877,22 +884,20 @@ def main():
     total_inserted = sum(r.get("rows_inserted", 0) for r in results)
     total_updated = sum(r.get("rows_updated", 0) for r in results)
     total_unchanged = sum(r.get("rows_unchanged", 0) for r in results)
+    n_skipped = skipped + skipped_stale          # unchanged since the last load + older than the loaded snapshot
+    rows_skipped = total_unchanged + total_dups   # identical rows (not touched) + duplicate key rows inside a file
+    rows_read = sum(r.get("total_records", 0) for r in results if r["status"] == "SUCCESS")
     log_summary(logger, Path(__file__).name, [
-        "Files",
-        ("planned (latest version per source)", total_tasks),
-        ("skipped (unchanged since last load)", skipped),
-        ("skipped (older snapshot already loaded)", skipped_stale),
-        ("executed this run", len(results) - skipped_stale),
+        "STEP 6:",
+        ("total s3 files", success_count + failed_count + n_skipped),
         ("  - loaded", success_count),
         ("  - failed", failed_count),
-        "Rows",
-        ("loaded (inserted + updated + unchanged)", total_loaded_rows),
+        ("  - skipped", n_skipped),
+        ("total rows", rows_read),
         ("  - inserted", total_inserted),
-        ("  - updated (value changed)", total_updated),
-        ("  - unchanged (identical, not touched)", total_unchanged),
-        ("rejected (see Rejected_Rows sheet)", total_rejected),
-        ("duplicate key rows dropped", total_dups),
-        "Staging",
+        ("  - updated", total_updated),
+        ("  - skipped", rows_skipped),
+        ("  - rejected", total_rejected),
         ("files staged on the cluster volume", sum(1 for r in results if r.get("staging") == "cluster")),
     ])
     return failed_count == 0

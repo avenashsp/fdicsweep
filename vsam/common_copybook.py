@@ -53,48 +53,31 @@ def parse_filename(name):
     return co.upper(), src.upper(), dt
 
 
-def infer_columns_from_df(df: pd.DataFrame) -> list:
+def columns_from_headers(df: pd.DataFrame) -> list:
     """
-    Infers column names and PostgreSQL datatypes directly from a DataFrame's header and data.
-    Used for AGILETIC source company or when copybook is missing.
+    Column metadata for a file WITHOUT a copybook: one text column per file header. Nothing is inferred from the data
+    (types come from copybooks); only date-named columns are converted later (see vsam/common_dates.py).
     """
-    inferred_cols = []
-    if df is None or df.empty:
-        return inferred_cols
-
+    out = []
+    if df is None:
+        return out
     for col_name in df.columns:
-        c_norm = norm_col(col_name)
-        val = df[col_name]
-        col_series = val.iloc[:, 0] if isinstance(val, pd.DataFrame) else val
-        s_clean = col_series.dropna().astype(str).str.strip()
-        s_non_empty = s_clean[s_clean != ""]
-        if s_non_empty.empty:
-            sql_type = "text"
-        elif (s_non_empty.str.fullmatch(r"^\d{4}-\d{2}-\d{2}$").sum() / len(s_non_empty)) >= 0.8:
-            sql_type = "date"
-        elif (s_non_empty.str.fullmatch(r"^\d{4}_\d{2}_\d{2}$").sum() / len(s_non_empty)) >= 0.8:
-            sql_type = "varchar(10)"
-        elif (s_non_empty.str.fullmatch(r"^-?\d+$").sum() / len(s_non_empty)) == 1.0:
-            max_len = int(s_non_empty.str.len().max())
-            sql_type = "integer" if max_len <= 9 else "bigint"
-        elif (s_non_empty.str.fullmatch(r"^-?\d+(\.\d+)?$").sum() / len(s_non_empty)) >= 0.9:
-            sql_type = "numeric"
-        else:
-            max_len = int(s_non_empty.str.len().max())
-            sql_type = f"varchar({max(max_len + 4, 10)})" if max_len <= 255 else "text"
-
-        inferred_cols.append({
-            "col_name": c_norm,
-            "sql_type": sql_type,
-            "is_filler": "NO"
-        })
-    return inferred_cols
+        out.append({"col_name": norm_col(col_name), "header": str(col_name), "sql_type": "text", "is_filler": "NO"})
+    return out
 
 
 # -----------------------------------------------------------------------------
 # Copybook Parser
 # -----------------------------------------------------------------------------
 def sql_type(pic, usage):
+    """
+    Standard COBOL -> PostgreSQL mapping:
+      PIC X(n) / A(n)                         varchar(n)  (Step 03 may make it char(n) when every value has exactly n characters)
+      PIC S9(p)V9(s) COMP-3 and zoned DISPLAY numeric(p+s, s)   (never float / real)
+      COMP / COMP-4 / COMP-5 / BINARY         S9(1-4) smallint, S9(5-9) integer, S9(10-18) bigint
+                                              (an unsigned 9-digit one is bigint: it can exceed 2,147,483,647)
+      COMP-1 real, COMP-2 double precision
+    """
     u = norm_usage(usage)
     if u == "COMP-1":
         return "real"
@@ -103,10 +86,17 @@ def sql_type(pic, usage):
     p = re.sub(r"([A-Za-z9])\((\d+)\)", lambda m: m.group(1) * int(m.group(2)), (pic or "").upper())
     if p and set(p) <= set("S9V"):
         ip, _, dp = p.replace("S", "").partition("V")
-        tot = len(ip) + len(dp)
-        if not dp:
-            return "integer" if tot <= 9 else "bigint" if tot <= 18 else f"numeric({tot},0)"
-        return f"numeric({tot},{len(dp)})"
+        ints, scale = len(ip), len(dp)
+        tot = ints + scale
+        if tot == 0:
+            return "text"
+        if u in ("COMP", "COMP-4", "COMP-5") and scale == 0:           # binary integer
+            if tot <= 4:
+                return "smallint"
+            if tot <= 8 or (tot == 9 and "S" in p):
+                return "integer"
+            return "bigint" if tot <= 18 else f"numeric({tot},0)"
+        return f"numeric({tot},{scale})"                                # packed (COMP-3), zoned DISPLAY, binary with decimals
     if p and set(p) <= set("XA9") and ("X" in p or "A" in p):
         return f"varchar({len(p)})"
     return "text"
@@ -163,6 +153,9 @@ def copybook_types(fields):
 # -----------------------------------------------------------------------------
 # Target Profiles Merger for Multi-Company Shared Tables
 # -----------------------------------------------------------------------------
+_INT_TYPES = ["smallint", "integer", "bigint"]
+
+
 def _num_info(t):
     t = t.lower()
     if t in ("smallint", "integer", "bigint"):
@@ -178,14 +171,17 @@ def merge_type(a, b):
     va, vb = re.fullmatch(r"varchar\((\d+)\)", ta), re.fullmatch(r"varchar\((\d+)\)", tb)
     if va and vb:
         return f"varchar({max(int(va.group(1)), int(vb.group(1)))})"
+    ca, cb = re.fullmatch(r"(?:var)?char\((\d+)\)", ta), re.fullmatch(r"(?:var)?char\((\d+)\)", tb)
+    if ca and cb:
+        return f"varchar({max(int(ca.group(1)), int(cb.group(1)))})"
     na, nb = _num_info(ta), _num_info(tb)
     if na and nb:
         if na[0] == "any" or nb[0] == "any":
             return "numeric"
+        if ta in _INT_TYPES and tb in _INT_TYPES:                        # both binary integers: the wider one
+            return max(ta, tb, key=_INT_TYPES.index)
         scale = max(na[1], nb[1])
         ints = max(na[0] - na[1], nb[0] - nb[1])
-        if na[1] == 0 and nb[1] == 0:
-            return "bigint" if max(na[0], nb[0]) > 10 else "integer"
         return f"numeric({ints + scale},{scale})"
     if {ta, tb} <= {"date", "timestamp"}:
         return "timestamp"

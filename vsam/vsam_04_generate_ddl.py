@@ -8,11 +8,11 @@ Generates valid PostgreSQL DDL for all VSAM target tables using:
   - Table/schema mapping from Step 02 (load_matrix.csv)
   - Profile (including schema_col & key columns) from Step 03 (type_gate.json)
 
-For AGILETIC source company:
-  - Column names and datatypes are directly inferred from S3 CSV headers & data.
-  - Key columns are taken from mapped copybook or auto-detected in positional order.
-For other source companies:
-  - Copybook column specs with dynamic date regex and varchar length auto-widening.
+Every source company alike (no company is special):
+  - Column types come from the copybook (standard COBOL -> PostgreSQL mapping). The data only turns date-named
+    columns into `timestamp` (formats in vsam/common_dates.py), picks char(n) vs varchar(n) for PIC X(n) and widens
+    X(n) columns for longer values. Without a copybook every column is text (nothing is inferred).
+  - Keys come from the copybook KEY group or korg_overrides only; nothing is auto-detected.
 
 Generates inside outputs/vsam/gen_ddl/:
   - outputs/vsam/gen_ddl/<schema>.sql      (CREATE SCHEMA + CREATE TABLE)
@@ -227,24 +227,14 @@ def main():
         cb_display = cb_name_raw if (cb_name_raw and cb_name_raw.upper() != "NO_COPYBOOK") else "NO_COPYBOOK"
         sc_display = schema_col if (schema_col and schema_col.upper() != "NO_KORG") else "NO_KORG"
 
-        # Check for AGILETIC source company
-        is_agiletic = "AGILETIC" in str(co).upper()
+        # Fallback to the Step 03 profile (copybook key) or korg_overrides if key_cols was blank
+        if not key_cols and tg.get("pk_cols"):
+            key_cols = [norm_col(c) for c in tg["pk_cols"] if c]
+        if not key_cols:
+            first_fn = src_rows["s3_filename"].iloc[0] if "s3_filename" in src_rows.columns else ""
+            key_cols = get_korg_override_pkey(co, src, first_fn)
 
-        # Fallback to Step 03 profile or korg_overrides if key_cols was blank
-        if is_agiletic:
-            # For AGILETIC: key columns from mapped copybook or positional auto-discovery in Step 03
-            key_cols = [norm_col(c) for c in tg.get("pk_cols", []) if c] if tg.get("pk_valid") else []
-        else:
-            if not key_cols and tg.get("pk_cols"):
-                key_cols = [norm_col(c) for c in tg["pk_cols"] if c]
-            if not key_cols:
-                first_fn = src_rows["s3_filename"].iloc[0] if "s3_filename" in src_rows.columns else ""
-                key_cols = get_korg_override_pkey(co, src, first_fn)
-
-        if is_agiletic:
-            # For AGILETIC: directly create column names and datatype inferred from CSV in Step 03
-            columns_meta = tg.get("columns", [])
-        elif columns_meta:
+        if columns_meta:
             # Step 02 column map: columns named per --tbl-col, datatype from the mapped copybook column.
             # Sources that share this table contribute their columns too (union, first occurrence wins).
             merged, seen = [], set()
@@ -256,7 +246,7 @@ def main():
                         merged.append(c)
             columns_meta = merged
         elif not columns_meta:
-            # When copybook is missing: retrieve columns inferred from file header in Step 03
+            # When copybook is missing: text columns taken from the file headers in Step 03
             columns_meta = tg.get("columns", [])
 
         if not columns_meta:
@@ -355,12 +345,14 @@ def main():
     else:
         logger.info("Dry run complete. Use --execute or 'sweep.py vsam apply-ddl' to provision tables.")
 
+    # distinct (schema, table) pairs - a table that several sources feed is counted once
+    gen_tables = {m for v in per_schema_pre.values() for st in v for m in re.findall(r'CREATE TABLE IF NOT EXISTS "([^"]+)"\."([^"]+)"', st)}
+    gen_pks = {m for v in per_schema_post.values() for st in v for m in re.findall(r'ALTER TABLE\s+"([^"]+)"\."([^"]+)"', st)}
     log_summary(logger, Path(__file__).name, [
-        ('schemas generated', len(per_schema_pre)),
-        ('tables generated', sum(len(v) for v in per_schema_pre.values())),
-        ('tables with PK constraint', sum(len(v) for v in per_schema_post.values())),
-        ('tables skipped', sum(1 for r in report if r['status'] != 'DDL_OK')),
-        ('execution mode', 'LIVE EXECUTE' if args.execute else 'DRY RUN'),
+        "STEP 4:",
+        ("schemas generated", len({sch for sch, _ in gen_tables})),
+        ("tables generated", len(gen_tables)),
+        ("pk generated", len(gen_pks)),
     ])
 
 
