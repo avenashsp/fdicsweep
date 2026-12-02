@@ -23,7 +23,7 @@ def test_fixed_format_with_sequence_numbers_and_change_tags():
     assert [x["col_name"] for x in f if x["is_key"]] == ["mxsopto_agile_bank", "mxsopto_broker_account"]
     assert f[-1]["is_filler"] and not f[-1]["is_key"]
     types = {x["field_name"]: x["sql_type"] for x in f}
-    assert types["MXSOPTO-AGILE-BANK"] == "numeric(4,0)" and types["MXSOPTO-BROKER-ACCOUNT"] == "varchar(12)"
+    assert types["MXSOPTO-AGILE-BANK"] == "varchar(4)" and types["MXSOPTO-BROKER-ACCOUNT"] == "varchar(12)"
 
 
 def test_pseudo_text_names_comp3_and_digit_leading_fields():
@@ -88,7 +88,7 @@ def test_unwrap_pseudo_text():
 @pytest.mark.parametrize("pic,usage,expected", [
     ("X(10)", "", "varchar(10)"), ("A(3)", "", "varchar(3)"),
     ("S9(7)V99", "COMP-3", "numeric(9,2)"), ("S9(7)V99", "PACKED-DECIMAL", "numeric(9,2)"),
-    ("9(4)", "", "numeric(4,0)"), ("S9(5)V9(2)", "", "numeric(7,2)"),                   # zoned decimal (display)
+    ("9(4)", "", "varchar(4)"), ("S9(4)", "", "numeric(4,0)"), ("S9(5)V9(2)", "", "numeric(7,2)"),                   # zoned decimal (display)
     ("S9(4)", "COMP", "smallint"), ("S9(1)", "COMP-4", "smallint"), ("S9(5)", "BINARY", "integer"), ("S9(9)", "COMP", "integer"),
     ("9(9)", "COMP", "bigint"),                                                           # unsigned 9 digits can exceed 2,147,483,647
     ("S9(10)", "COMP", "bigint"), ("S9(18)", "COMP-5", "bigint"), ("S9(19)", "COMP", "numeric(19,0)"),

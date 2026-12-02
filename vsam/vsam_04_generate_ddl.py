@@ -9,9 +9,8 @@ Generates valid PostgreSQL DDL for all VSAM target tables using:
   - Profile (including schema_col & key columns) from Step 03 (type_gate.json)
 
 Every source company alike (no company is special):
-  - Column types come from the copybook (standard COBOL -> PostgreSQL mapping). The data only turns date-named
-    columns into `timestamp` (formats in vsam/common_dates.py), picks char(n) vs varchar(n) for PIC X(n) and widens
-    X(n) columns for longer values. Without a copybook every column is text (nothing is inferred).
+  - Column types come from the copybook (standard COBOL -> PostgreSQL mapping). PIC X(n) and unsigned
+    PIC 9(n) are varchar(n) (leading zeros kept); the data only widens them to the longest value. No dates / timestamps. Without a copybook every column is text (nothing is inferred).
   - Keys come from the copybook KEY group or korg_overrides only; nothing is auto-detected.
 
 Generates inside outputs/vsam/gen_ddl/:

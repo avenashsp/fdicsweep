@@ -253,7 +253,6 @@ def prepare_file(task, tg_prof, cb_meta, index, worker_id, snapshot_msg=""):
         "size_bytes": int(size_mb * 1024 * 1024), "size_mb": size_mb, "worker_id": worker_id,
         "snapshot_msg": snapshot_msg or f"source={source_key};snapshot={task.get('version_date', '')}",
         "expected_key": tg_key, "pk_error": tg.get("pk_error", ""), "s3_meta": None, "has_schema_col": has_schema_col,
-        "date_formats": tg.get("date_formats") or {},
     }
 
 

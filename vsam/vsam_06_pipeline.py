@@ -35,25 +35,6 @@ CREATE FUNCTION pg_temp.sw_nines(t text) RETURNS boolean LANGUAGE sql IMMUTABLE 
   $f$ SELECT btrim(t, @WS@) ~ '^9+$' OR btrim(t, @WS@) ~ '^9{4}[-_]9{2}[-_]9{2}$' $f$;
 CREATE FUNCTION pg_temp.sw_sent(t text) RETURNS boolean LANGUAGE sql IMMUTABLE AS
   $f$ SELECT pg_temp.sw_blank(t) OR pg_temp.sw_nines(t) OR btrim(t, @WS@) ~ '^0+$' OR btrim(t, @WS@) ~ '^0{4}[-_]0{2}[-_]0{2}$' $f$;
-CREATE FUNCTION pg_temp.sw_dsent(t text) RETURNS boolean LANGUAGE sql IMMUTABLE AS
-  $f$ SELECT regexp_replace(t, '\\D', '', 'g') <> '' AND (regexp_replace(t, '\\D', '', 'g') ~ '^0+$' OR regexp_replace(t, '\\D', '', 'g') ~ '^9+$') $f$;
-CREATE FUNCTION pg_temp.sw_iso(t text, fmt text) RETURNS text LANGUAGE sql IMMUTABLE AS
-  $f$ SELECT CASE fmt
-    WHEN 'CYYMMDD' THEN CASE WHEN t ~ '^[01]\\d{6}$' THEN (1900 + 100 * substr(t, 1, 1)::int + substr(t, 2, 2)::int)::text || '-' || substr(t, 4, 2) || '-' || substr(t, 6, 2) END
-    WHEN 'YYYYDDD' THEN CASE WHEN t ~ '^\\d{7}$' AND substr(t, 1, 4)::int BETWEEN 1000 AND 9998 AND substr(t, 5, 3)::int BETWEEN 1 AND 366
-        AND extract(year FROM make_date(substr(t, 1, 4)::int, 1, 1) + (substr(t, 5, 3)::int - 1)) = substr(t, 1, 4)::int
-        THEN (make_date(substr(t, 1, 4)::int, 1, 1) + (substr(t, 5, 3)::int - 1))::text END
-    WHEN 'YYYYMMDD' THEN CASE WHEN t ~ '^\\d{8}$' THEN substr(t, 1, 4) || '-' || substr(t, 5, 2) || '-' || substr(t, 7, 2) END
-    WHEN 'YYMMDD' THEN CASE WHEN t ~ '^\\d{6}$' THEN (CASE WHEN substr(t, 1, 2)::int < 50 THEN 2000 ELSE 1900 END + substr(t, 1, 2)::int)::text || '-' || substr(t, 3, 2) || '-' || substr(t, 5, 2) END
-    WHEN 'YYYY_MM_DD' THEN CASE WHEN t ~ '^\\d{4}_\\d{2}_\\d{2}$' THEN replace(t, '_', '-') END
-    WHEN 'YYYY-MM-DD' THEN CASE WHEN t ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN t END
-    WHEN 'YYYY/MM/DD' THEN CASE WHEN t ~ '^\\d{4}/\\d{2}/\\d{2}$' THEN replace(t, '/', '-') END
-    WHEN 'MM/DD/YYYY' THEN CASE WHEN t ~ '^\\d{2}/\\d{2}/\\d{4}$' THEN substr(t, 7, 4) || '-' || substr(t, 1, 2) || '-' || substr(t, 4, 2) END
-    WHEN 'ISO_TS' THEN CASE WHEN t ~ '^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?$' THEN replace(t, 'T', ' ') END
-    WHEN 'ISO_ANY' THEN CASE WHEN t ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN t WHEN t ~ '^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?$' THEN replace(t, 'T', ' ') END
-  END $f$;
-CREATE FUNCTION pg_temp.sw_ts_ok(t text, fmt text) RETURNS boolean LANGUAGE sql IMMUTABLE AS
-  $f$ SELECT COALESCE(pg_input_is_valid(pg_temp.sw_iso(t, fmt), 'timestamp'), false) $f$;
 CREATE FUNCTION pg_temp.sw_last3(t text) RETURNS text LANGUAGE sql IMMUTABLE AS
   $f$ SELECT CASE WHEN length(d) >= 3 THEN right(d, 3) ELSE lpad(d, 3, '0') END FROM (SELECT (regexp_match(split_part(btrim(t, @WS@), '.', 1), '(\\d+)\\D*$'))[1] AS d) x $f$;
 """.replace("@WS@", WS)
@@ -63,18 +44,14 @@ def _is_text(type_name):
     return type_name in TEXT_TYPES
 
 
-TS_TYPE = "timestamp without time zone"
+def _varchar(type_name):
+    return type_name.startswith(("character varying", "character(", "character ")) or type_name == "text"
 
 
-def date_format(f, meta_cols, c):
-    """
-    Date format of a column of this file, or None when the column is not converted as a date. A column is converted
-    when the TABLE column is a timestamp: with the format Step 03 found (profile `date_formats`), otherwise an ISO
-    date / timestamp. Sentinels (all 0s / 9s) load as NULL either way.
-    """
-    if meta_cols[c]["type"] != TS_TYPE:
-        return None
-    return (f.get("date_formats") or {}).get(c, "ISO_ANY")
+def _clean(c, type_name):
+    """Value of column c as staged: text columns lose trailing whitespace only (leading zeros / spaces stay); others are trimmed."""
+    fn = "rtrim" if _varchar(type_name) else "btrim"
+    return f"NULLIF({fn}(r.{q(c)}, {WS}), '')"
 
 
 def dest_expr(route_col, alias="r"):
@@ -112,12 +89,7 @@ def _reject_inserts(i, f, meta_cols, arbiter, keyed, N):
     typed = [c for c in f["present"] if not _is_text(meta_cols[c]["type"])]
     if typed:
         def bad_test(c):
-            fmt = date_format(f, meta_cols, c)
-            if fmt:       # date column: sentinels (0s / 9s) are NULL, anything else must be a valid date in the column's format
-                v = f"btrim(r.{q(c)}, {WS})"
-                return (f"CASE WHEN NULLIF({v}, '') IS NOT NULL AND NOT pg_temp.sw_dsent({v}) AND NOT pg_temp.sw_ts_ok({v}, {lit(fmt)}) "
-                        f"THEN {lit(c + ' = ')} || quote_literal(left(r.{q(c)}, 100)) END")
-            return (f"CASE WHEN NOT pg_input_is_valid(NULLIF(btrim(r.{q(c)}, {WS}), ''), {lit(meta_cols[c]['type'])}) "
+            return (f"CASE WHEN NOT pg_input_is_valid({_clean(c, meta_cols[c]['type'])}, {lit(meta_cols[c]['type'])}) "
                     f"THEN {lit(c + ' = ')} || quote_literal(left(r.{q(c)}, 100)) END")
         tests = ", ".join(bad_test(c) for c in typed)
         out.append(
@@ -127,11 +99,7 @@ def _reject_inserts(i, f, meta_cols, arbiter, keyed, N):
             f"WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = {i} AND b.row_no = r._row_no)) x WHERE cardinality(x.bad) > 0;\n")
 
     def typed_value(c):
-        fmt = date_format(f, meta_cols, c)
-        if fmt:
-            v = f"btrim(r.{q(c)}, {WS})"
-            return (f"(CASE WHEN pg_temp.sw_dsent({v}) THEN NULL ELSE pg_temp.sw_iso({v}, {lit(fmt)})::timestamp END) AS {q(c)}")
-        return f"NULLIF(btrim(r.{q(c)}, {WS}), '')::{meta_cols[c]['type']} AS {q(c)}"
+        return f"{_clean(c, meta_cols[c]['type'])}::{meta_cols[c]['type']} AS {q(c)}"
     sel = ", ".join(typed_value(c) for c in f["present"])
     head, tail = N.create()
     stage = (f"{head} {N.s_i(i)}{tail} AS SELECT r._row_no, {dest} AS _dest, {sel} FROM {raw} r "

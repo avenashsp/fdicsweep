@@ -9,25 +9,6 @@ CREATE FUNCTION pg_temp.sw_nines(t text) RETURNS boolean LANGUAGE sql IMMUTABLE 
   $f$ SELECT btrim(t, E' \t\r\n') ~ '^9+$' OR btrim(t, E' \t\r\n') ~ '^9{4}[-_]9{2}[-_]9{2}$' $f$;
 CREATE FUNCTION pg_temp.sw_sent(t text) RETURNS boolean LANGUAGE sql IMMUTABLE AS
   $f$ SELECT pg_temp.sw_blank(t) OR pg_temp.sw_nines(t) OR btrim(t, E' \t\r\n') ~ '^0+$' OR btrim(t, E' \t\r\n') ~ '^0{4}[-_]0{2}[-_]0{2}$' $f$;
-CREATE FUNCTION pg_temp.sw_dsent(t text) RETURNS boolean LANGUAGE sql IMMUTABLE AS
-  $f$ SELECT regexp_replace(t, '\D', '', 'g') <> '' AND (regexp_replace(t, '\D', '', 'g') ~ '^0+$' OR regexp_replace(t, '\D', '', 'g') ~ '^9+$') $f$;
-CREATE FUNCTION pg_temp.sw_iso(t text, fmt text) RETURNS text LANGUAGE sql IMMUTABLE AS
-  $f$ SELECT CASE fmt
-    WHEN 'CYYMMDD' THEN CASE WHEN t ~ '^[01]\d{6}$' THEN (1900 + 100 * substr(t, 1, 1)::int + substr(t, 2, 2)::int)::text || '-' || substr(t, 4, 2) || '-' || substr(t, 6, 2) END
-    WHEN 'YYYYDDD' THEN CASE WHEN t ~ '^\d{7}$' AND substr(t, 1, 4)::int BETWEEN 1000 AND 9998 AND substr(t, 5, 3)::int BETWEEN 1 AND 366
-        AND extract(year FROM make_date(substr(t, 1, 4)::int, 1, 1) + (substr(t, 5, 3)::int - 1)) = substr(t, 1, 4)::int
-        THEN (make_date(substr(t, 1, 4)::int, 1, 1) + (substr(t, 5, 3)::int - 1))::text END
-    WHEN 'YYYYMMDD' THEN CASE WHEN t ~ '^\d{8}$' THEN substr(t, 1, 4) || '-' || substr(t, 5, 2) || '-' || substr(t, 7, 2) END
-    WHEN 'YYMMDD' THEN CASE WHEN t ~ '^\d{6}$' THEN (CASE WHEN substr(t, 1, 2)::int < 50 THEN 2000 ELSE 1900 END + substr(t, 1, 2)::int)::text || '-' || substr(t, 3, 2) || '-' || substr(t, 5, 2) END
-    WHEN 'YYYY_MM_DD' THEN CASE WHEN t ~ '^\d{4}_\d{2}_\d{2}$' THEN replace(t, '_', '-') END
-    WHEN 'YYYY-MM-DD' THEN CASE WHEN t ~ '^\d{4}-\d{2}-\d{2}$' THEN t END
-    WHEN 'YYYY/MM/DD' THEN CASE WHEN t ~ '^\d{4}/\d{2}/\d{2}$' THEN replace(t, '/', '-') END
-    WHEN 'MM/DD/YYYY' THEN CASE WHEN t ~ '^\d{2}/\d{2}/\d{4}$' THEN substr(t, 7, 4) || '-' || substr(t, 1, 2) || '-' || substr(t, 4, 2) END
-    WHEN 'ISO_TS' THEN CASE WHEN t ~ '^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d{1,6})?$' THEN replace(t, 'T', ' ') END
-    WHEN 'ISO_ANY' THEN CASE WHEN t ~ '^\d{4}-\d{2}-\d{2}$' THEN t WHEN t ~ '^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d{1,6})?$' THEN replace(t, 'T', ' ') END
-  END $f$;
-CREATE FUNCTION pg_temp.sw_ts_ok(t text, fmt text) RETURNS boolean LANGUAGE sql IMMUTABLE AS
-  $f$ SELECT COALESCE(pg_input_is_valid(pg_temp.sw_iso(t, fmt), 'timestamp'), false) $f$;
 CREATE FUNCTION pg_temp.sw_last3(t text) RETURNS text LANGUAGE sql IMMUTABLE AS
   $f$ SELECT CASE WHEN length(d) >= 3 THEN right(d, 3) ELSE lpad(d, 3, '0') END FROM (SELECT (regexp_match(split_part(btrim(t, E' \t\r\n'), '.', 1), '(\d+)\D*$'))[1] AS d) x $f$;
 CREATE TEMP TABLE _c (k text PRIMARY KEY, n bigint NOT NULL DEFAULT 0) ON COMMIT DROP;
@@ -40,7 +21,7 @@ CREATE TEMP TABLE _raw1 (_row_no bigint GENERATED ALWAYS AS IDENTITY, "id" text,
 INSERT INTO _c SELECT 'raw|1', count(*) FROM _raw1;
 INSERT INTO _rej SELECT 1, x._dest, x._row_no, x._reason, x._detail, to_jsonb(x) - '_row_no' - '_reason' - '_detail' - '_dest' FROM (SELECT r.*, 'bcs' AS _dest, CASE WHEN pg_temp.sw_sent(r."id") AND pg_temp.sw_sent(r."v") THEN 'ALL_NULL' WHEN pg_temp.sw_blank(r."id") THEN 'PK_BLANK' WHEN pg_temp.sw_nines(r."id") THEN 'PK_SENTINEL' END AS _reason, CASE WHEN pg_temp.sw_sent(r."id") AND pg_temp.sw_sent(r."v") THEN 'All columns of the record are empty, blank or placeholder (0s / 9s) values' WHEN pg_temp.sw_blank(r."id") THEN array_to_string(ARRAY[CASE WHEN pg_temp.sw_blank(r."id") THEN 'PK column id is NULL / empty / blank' END], '; ') WHEN pg_temp.sw_nines(r."id") THEN array_to_string(ARRAY[CASE WHEN pg_temp.sw_nines(r."id") THEN 'PK column id contains sentinel value ' || btrim(r."id") END], '; ') END AS _detail FROM _raw1 r) x WHERE x._reason IS NOT NULL;
 INSERT INTO _rej SELECT 1, x._dest, x._row_no, 'BAD_VALUE', array_to_string(x.bad, '; '), to_jsonb(x) - '_row_no' - 'bad' - '_dest' FROM (SELECT r.*, 'bcs' AS _dest, array_remove(ARRAY[CASE WHEN NOT pg_input_is_valid(NULLIF(btrim(r."id", E' \t\r\n'), ''), 'integer') THEN 'id = ' || quote_literal(left(r."id", 100)) END], NULL) AS bad FROM _raw1 r WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = 1 AND b.row_no = r._row_no)) x WHERE cardinality(x.bad) > 0;
-CREATE TEMP TABLE _s1 ON COMMIT DROP AS SELECT r._row_no, 'bcs' AS _dest, NULLIF(btrim(r."id", E' \t\r\n'), '')::integer AS "id", NULLIF(btrim(r."v", E' \t\r\n'), '')::text AS "v" FROM _raw1 r WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = 1 AND b.row_no = r._row_no);
+CREATE TEMP TABLE _s1 ON COMMIT DROP AS SELECT r._row_no, 'bcs' AS _dest, NULLIF(btrim(r."id", E' \t\r\n'), '')::integer AS "id", NULLIF(rtrim(r."v", E' \t\r\n'), '')::text AS "v" FROM _raw1 r WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = 1 AND b.row_no = r._row_no);
 DROP TABLE _raw1;
 WITH d AS (DELETE FROM _s1 s USING (SELECT _row_no FROM (SELECT _row_no, row_number() OVER (PARTITION BY _dest, "id" ORDER BY _row_no DESC) AS rn FROM _s1) w WHERE rn > 1) l WHERE s._row_no = l._row_no RETURNING s._row_no, s._dest, to_jsonb(s) - '_row_no' - '_dest' AS js) INSERT INTO _rej SELECT 1, _dest, _row_no, 'DUP_IN_FILE', 'key (id)', js FROM d;
 INSERT INTO _c SELECT 'rejected|1', count(DISTINCT row_no) FROM _rej WHERE f = 1 AND reason <> 'DUP_IN_FILE';
@@ -81,25 +62,6 @@ CREATE FUNCTION pg_temp.sw_nines(t text) RETURNS boolean LANGUAGE sql IMMUTABLE 
   $f$ SELECT btrim(t, E' \t\r\n') ~ '^9+$' OR btrim(t, E' \t\r\n') ~ '^9{4}[-_]9{2}[-_]9{2}$' $f$;
 CREATE FUNCTION pg_temp.sw_sent(t text) RETURNS boolean LANGUAGE sql IMMUTABLE AS
   $f$ SELECT pg_temp.sw_blank(t) OR pg_temp.sw_nines(t) OR btrim(t, E' \t\r\n') ~ '^0+$' OR btrim(t, E' \t\r\n') ~ '^0{4}[-_]0{2}[-_]0{2}$' $f$;
-CREATE FUNCTION pg_temp.sw_dsent(t text) RETURNS boolean LANGUAGE sql IMMUTABLE AS
-  $f$ SELECT regexp_replace(t, '\D', '', 'g') <> '' AND (regexp_replace(t, '\D', '', 'g') ~ '^0+$' OR regexp_replace(t, '\D', '', 'g') ~ '^9+$') $f$;
-CREATE FUNCTION pg_temp.sw_iso(t text, fmt text) RETURNS text LANGUAGE sql IMMUTABLE AS
-  $f$ SELECT CASE fmt
-    WHEN 'CYYMMDD' THEN CASE WHEN t ~ '^[01]\d{6}$' THEN (1900 + 100 * substr(t, 1, 1)::int + substr(t, 2, 2)::int)::text || '-' || substr(t, 4, 2) || '-' || substr(t, 6, 2) END
-    WHEN 'YYYYDDD' THEN CASE WHEN t ~ '^\d{7}$' AND substr(t, 1, 4)::int BETWEEN 1000 AND 9998 AND substr(t, 5, 3)::int BETWEEN 1 AND 366
-        AND extract(year FROM make_date(substr(t, 1, 4)::int, 1, 1) + (substr(t, 5, 3)::int - 1)) = substr(t, 1, 4)::int
-        THEN (make_date(substr(t, 1, 4)::int, 1, 1) + (substr(t, 5, 3)::int - 1))::text END
-    WHEN 'YYYYMMDD' THEN CASE WHEN t ~ '^\d{8}$' THEN substr(t, 1, 4) || '-' || substr(t, 5, 2) || '-' || substr(t, 7, 2) END
-    WHEN 'YYMMDD' THEN CASE WHEN t ~ '^\d{6}$' THEN (CASE WHEN substr(t, 1, 2)::int < 50 THEN 2000 ELSE 1900 END + substr(t, 1, 2)::int)::text || '-' || substr(t, 3, 2) || '-' || substr(t, 5, 2) END
-    WHEN 'YYYY_MM_DD' THEN CASE WHEN t ~ '^\d{4}_\d{2}_\d{2}$' THEN replace(t, '_', '-') END
-    WHEN 'YYYY-MM-DD' THEN CASE WHEN t ~ '^\d{4}-\d{2}-\d{2}$' THEN t END
-    WHEN 'YYYY/MM/DD' THEN CASE WHEN t ~ '^\d{4}/\d{2}/\d{2}$' THEN replace(t, '/', '-') END
-    WHEN 'MM/DD/YYYY' THEN CASE WHEN t ~ '^\d{2}/\d{2}/\d{4}$' THEN substr(t, 7, 4) || '-' || substr(t, 1, 2) || '-' || substr(t, 4, 2) END
-    WHEN 'ISO_TS' THEN CASE WHEN t ~ '^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d{1,6})?$' THEN replace(t, 'T', ' ') END
-    WHEN 'ISO_ANY' THEN CASE WHEN t ~ '^\d{4}-\d{2}-\d{2}$' THEN t WHEN t ~ '^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d{1,6})?$' THEN replace(t, 'T', ' ') END
-  END $f$;
-CREATE FUNCTION pg_temp.sw_ts_ok(t text, fmt text) RETURNS boolean LANGUAGE sql IMMUTABLE AS
-  $f$ SELECT COALESCE(pg_input_is_valid(pg_temp.sw_iso(t, fmt), 'timestamp'), false) $f$;
 CREATE FUNCTION pg_temp.sw_last3(t text) RETURNS text LANGUAGE sql IMMUTABLE AS
   $f$ SELECT CASE WHEN length(d) >= 3 THEN right(d, 3) ELSE lpad(d, 3, '0') END FROM (SELECT (regexp_match(split_part(btrim(t, E' \t\r\n'), '.', 1), '(\d+)\D*$'))[1] AS d) x $f$;
 CREATE TEMP TABLE _c (k text PRIMARY KEY, n bigint NOT NULL DEFAULT 0) ON COMMIT DROP;
@@ -111,7 +73,7 @@ CREATE TEMP TABLE _raw1 (_row_no bigint GENERATED ALWAYS AS IDENTITY, "id" text,
 \copy _raw1 ("id", "v") FROM PROGRAM 'cat x' WITH (FORMAT csv, HEADER true, DELIMITER ',', ENCODING 'UTF8');
 INSERT INTO _c SELECT 'raw|1', count(*) FROM _raw1;
 INSERT INTO _rej SELECT 1, x._dest, x._row_no, 'BAD_VALUE', array_to_string(x.bad, '; '), to_jsonb(x) - '_row_no' - 'bad' - '_dest' FROM (SELECT r.*, 'bcs' AS _dest, array_remove(ARRAY[CASE WHEN NOT pg_input_is_valid(NULLIF(btrim(r."id", E' \t\r\n'), ''), 'integer') THEN 'id = ' || quote_literal(left(r."id", 100)) END], NULL) AS bad FROM _raw1 r WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = 1 AND b.row_no = r._row_no)) x WHERE cardinality(x.bad) > 0;
-CREATE TEMP TABLE _s1 ON COMMIT DROP AS SELECT r._row_no, 'bcs' AS _dest, NULLIF(btrim(r."id", E' \t\r\n'), '')::integer AS "id", NULLIF(btrim(r."v", E' \t\r\n'), '')::text AS "v" FROM _raw1 r WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = 1 AND b.row_no = r._row_no);
+CREATE TEMP TABLE _s1 ON COMMIT DROP AS SELECT r._row_no, 'bcs' AS _dest, NULLIF(btrim(r."id", E' \t\r\n'), '')::integer AS "id", NULLIF(rtrim(r."v", E' \t\r\n'), '')::text AS "v" FROM _raw1 r WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = 1 AND b.row_no = r._row_no);
 DROP TABLE _raw1;
 INSERT INTO _rej SELECT 1, s._dest, s._row_no, 'NOT_NULL', col, to_jsonb(s) - '_row_no' - '_dest' FROM _s1 s CROSS JOIN LATERAL unnest(array_remove(ARRAY[CASE WHEN s."id" IS NULL THEN 'id' END], NULL)) AS col;
 DELETE FROM _s1 s WHERE EXISTS (SELECT 1 FROM _rej r WHERE r.f = 1 AND r.row_no = s._row_no);
@@ -122,7 +84,7 @@ CREATE TEMP TABLE _raw2 (_row_no bigint GENERATED ALWAYS AS IDENTITY, "id" text,
 \copy _raw2 ("id", "v") FROM PROGRAM 'cat x' WITH (FORMAT csv, HEADER true, DELIMITER ',', ENCODING 'UTF8');
 INSERT INTO _c SELECT 'raw|2', count(*) FROM _raw2;
 INSERT INTO _rej SELECT 2, x._dest, x._row_no, 'BAD_VALUE', array_to_string(x.bad, '; '), to_jsonb(x) - '_row_no' - 'bad' - '_dest' FROM (SELECT r.*, 'bcs' AS _dest, array_remove(ARRAY[CASE WHEN NOT pg_input_is_valid(NULLIF(btrim(r."id", E' \t\r\n'), ''), 'integer') THEN 'id = ' || quote_literal(left(r."id", 100)) END], NULL) AS bad FROM _raw2 r WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = 2 AND b.row_no = r._row_no)) x WHERE cardinality(x.bad) > 0;
-CREATE TEMP TABLE _s2 ON COMMIT DROP AS SELECT r._row_no, 'bcs' AS _dest, NULLIF(btrim(r."id", E' \t\r\n'), '')::integer AS "id", NULLIF(btrim(r."v", E' \t\r\n'), '')::text AS "v" FROM _raw2 r WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = 2 AND b.row_no = r._row_no);
+CREATE TEMP TABLE _s2 ON COMMIT DROP AS SELECT r._row_no, 'bcs' AS _dest, NULLIF(btrim(r."id", E' \t\r\n'), '')::integer AS "id", NULLIF(rtrim(r."v", E' \t\r\n'), '')::text AS "v" FROM _raw2 r WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.f = 2 AND b.row_no = r._row_no);
 DROP TABLE _raw2;
 INSERT INTO _rej SELECT 2, s._dest, s._row_no, 'NOT_NULL', col, to_jsonb(s) - '_row_no' - '_dest' FROM _s2 s CROSS JOIN LATERAL unnest(array_remove(ARRAY[CASE WHEN s."id" IS NULL THEN 'id' END], NULL)) AS col;
 DELETE FROM _s2 s WHERE EXISTS (SELECT 1 FROM _rej r WHERE r.f = 2 AND r.row_no = s._row_no);

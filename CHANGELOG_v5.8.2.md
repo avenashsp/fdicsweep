@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.8.2] - 2026-12-02
+
+### Changed - VSAM types simplified: no date conversion, text for X(n) and unsigned 9(n), exact widening
+- **All date / timestamp conversion is removed** (`vsam/common_dates.py`, the Step 03 date detection and `date_formats` profile key, the SQL helpers `sw_dsent` / `sw_iso` / `sw_ts_ok` and the date branches of Step 06). Date fields load exactly as their copybook type says; sentinels such as `0000000` are no longer turned into NULL by a date rule.
+- **`PIC X(n)`, `PIC A(n)` and unsigned display `PIC 9(n)` -> `varchar(n)`.** Leading zeros are never removed; only trailing whitespace is trimmed on load. Signed / decimal zoned fields (`S9(p)`, `9(p)V9(s)`) and COMP / COMP-3 / COMP-1 / COMP-2 keep the standard mapping (`numeric`, `smallint`, `integer`, `bigint`, `real`, `double precision`).
+- **Step 03 widens varchar columns to the exact longest value** (`varchar(longest)`, trailing spaces ignored; the old `longest + 4` and the `char(n)` inference are gone). A later file with a longer value is rejected as `BAD_VALUE`.
+- Keys that are unsigned `PIC 9(n)` (for example the korg) are now `varchar` keys; the schema routing already works on the text value.
+- Existing tables created with the old numeric / `timestamp` / `char` types must be dropped and recreated (Step 04 + Step 05).
+- Tests: type mapping, exact widening, no date conversion (types, copybook parser, end-to-end with leading zeros and text dates); date tests removed; golden VSAM SQL regenerated.
+
+---
+
 ## [5.8.0] - 2026-12-02
 
 ### Fixed - index probes of the staged load (Oracle Step 06; VSAM `_existing` too)

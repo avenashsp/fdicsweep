@@ -44,7 +44,6 @@ from sweep_common import (
     norm_col,
 )
 from vsam.common_colmap import effective_columns_meta
-from vsam.common_dates import TIMESTAMP_TYPE, detect_format, is_date_name
 from vsam.vsam_common import (
     _opener,
     check_schema_col_is_pk,
@@ -320,61 +319,31 @@ def detect_schema_col(df, target_schemas):
 def detect_type_overrides(df, columns_meta):
     """
     Profiles the actual values of every column. The copybook decides the type (standard COBOL -> PostgreSQL mapping,
-    vsam/common_copybook.sql_type); the data only decides these things:
-      1. DATE columns - name has a DATE / DT token (table column or copybook field name): all values are checked
-         against the date formats of vsam/common_dates.py. One format that fits every usable value turns the column
-         into `timestamp` (sentinels 0s / 9s load as NULL); otherwise the column keeps its copybook type.
-      2. PIC X(n) / A(n) (varchar(n)): char(n) when every non-empty value has exactly n characters, otherwise
-         varchar(n); a value longer than n widens the column (varchar(longest + 4)).
+    vsam/common_copybook.sql_type); the data only decides one thing: a varchar(n) column (PIC X(n) / A(n) / unsigned
+    PIC 9(n)) whose file has a value longer than n is widened to varchar(longest value length, trailing spaces ignored).
+    No value is converted (no dates, no timestamps) and leading zeros are kept.
     Wrong-type data in other columns is NOT adjusted: it is rejected as BAD_VALUE when loading.
-    Returns (overrides {col: sql_type}, date_formats {col: format}, date_issues [{col_name, bad_count, ...}]).
+    Returns {col: sql_type}.
     """
-    overrides, date_formats, date_issues = {}, {}, []
+    overrides = {}
     if df is None or df.empty or not columns_meta:
-        return overrides, date_formats, date_issues
+        return overrides
 
     for c in columns_meta:
         col_name = c["col_name"]                      # table column (override key)
         df_col = c.get("header") or col_name          # column name in the file
-        orig_type = c.get("sql_type", "text")
-        if df_col not in df.columns:
+        m = re.fullmatch(r"varchar\((\d+)\)", str(c.get("sql_type", "text")).lower())
+        if not m or df_col not in df.columns:
             continue
-
         val = df[df_col]
         col_series = val.iloc[:, 0] if isinstance(val, pd.DataFrame) else val
-        raw = col_series.dropna().astype(str)
-        s_non_empty = raw.str.strip()
-        s_non_empty = s_non_empty[s_non_empty != ""]
-        if s_non_empty.empty:
+        lens = col_series.dropna().astype(str).str.rstrip(" \t\r\n").str.len()
+        if lens.empty:
             continue
-
-        # 1. DATE columns (by name)
-        if is_date_name(col_name, c.get("field_name")):
-            fmt, usable, bad = detect_format(col_series)
-            if fmt:
-                overrides[col_name] = TIMESTAMP_TYPE
-                date_formats[col_name] = fmt
-                continue
-            if usable == 0:
-                date_issues.append({"col_name": col_name, "sql_type": orig_type, "bad_count": 0,
-                                    "sample_bad_values": "no usable values (empty or 0s / 9s sentinels): kept as " + orig_type})
-            else:
-                bad_vals = [v for v in s_non_empty.unique()[:200] if not re.fullmatch(r"0+|9+", re.sub(r"\D", "", v) or "x")][:3]
-                date_issues.append({"col_name": col_name, "sql_type": orig_type, "bad_count": bad,
-                                    "sample_bad_values": f"not a valid date in one single format (kept as {orig_type}): {bad_vals}"})
-            # falls through: the copybook type rules below still apply
-
-        # 2. PIC X(n): char(n) vs varchar(n) from the data, widening for longer values
-        m = re.fullmatch(r"varchar\((\d+)\)", orig_type.lower())
-        if m:
-            decl_len = int(m.group(1))
-            actual_max = int(s_non_empty.str.len().max())
-            if actual_max > decl_len:
-                overrides[col_name] = f"varchar({max(decl_len, actual_max + 4)})"
-            elif decl_len > 0 and bool((raw[raw.str.strip() != ""].str.len() == decl_len).all()):
-                overrides[col_name] = f"char({decl_len})"
-
-    return overrides, date_formats, date_issues
+        actual_max = int(lens.max())
+        if actual_max > int(m.group(1)):
+            overrides[col_name] = f"varchar({actual_max})"
+    return overrides
 
 
 def validate_types(df, columns_meta, type_overrides=None):
@@ -555,24 +524,20 @@ def profile_source(source_key, rows, key_cols, target_schemas, columns_meta, mod
         else:
             result["issues"].append("NO_UNIQUE_DATA_UPTO_8_COLS")
 
-    # Column types: copybook types (standard mapping); the data only decides date columns, char(n) vs varchar(n) and
-    # widening of X(n) fields (see detect_type_overrides). A file without a copybook gets text columns from its headers.
+    # Column types: copybook types (standard mapping); the data only widens varchar(n) columns (see detect_type_overrides). A file without a copybook gets text columns from its headers.
     if not columns_meta:
         columns_meta = columns_from_headers(df)
         result["issues"].append(f"NO_COPYBOOK_TEXT_COLUMNS:{len(columns_meta)}_columns")
-        logger.info(f"  [NO-COPYBOOK] {source_key}: {len(columns_meta)} text columns from the file headers (only date-named columns are converted)")
-    type_overrides, date_formats, date_issues = detect_type_overrides(df, columns_meta)
+        logger.info(f"  [NO-COPYBOOK] {source_key}: {len(columns_meta)} text columns from the file headers ")
+    type_overrides = detect_type_overrides(df, columns_meta)
     result["type_overrides"] = type_overrides
-    result["date_formats"] = date_formats
     if type_overrides:
         retyped_desc = [f"{c}->{t}" for c, t in type_overrides.items()]
         result["issues"].append(f"DYNAMIC_TYPES:{len(type_overrides)}_columns({', '.join(retyped_desc[:5])})")
-        logger.info(f"  [DYNAMIC-TYPES] {source_key}: {len(date_formats)} date column(s) -> timestamp, "
-                    f"{len(type_overrides) - len(date_formats)} char / varchar adjustment(s) ({', '.join(retyped_desc[:5])})")
-    for di in date_issues:
-        logger.warning(f"  [DATE] {source_key}: column {di['col_name']} - {di['sample_bad_values']}")
+        logger.info(f"  [DYNAMIC-TYPES] {source_key}: {len(type_overrides)} varchar column(s) widened to the longest value "
+                    f"({', '.join(retyped_desc[:5])})")
 
-    type_issues = validate_types(df, columns_meta, type_overrides) + [d for d in date_issues if d["bad_count"]]
+    type_issues = validate_types(df, columns_meta, type_overrides)
     result["type_issues"].extend(type_issues)
     if type_issues:
         # Wrong-type values are not hidden: Step 06 rejects them (BAD_VALUE) instead of loading them as text.

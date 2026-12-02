@@ -86,9 +86,9 @@ def test_headers_map_to_copybook_types_and_snapshots_replace_keyless_tables(repo
     cols = q("SELECT string_agg(column_name || ':' || data_type, ',' ORDER BY ordinal_position) FROM information_schema.columns "
              "WHERE table_schema = 'bss01104' AND table_name = 'stg_achfile_v' AND column_name NOT IN "
              "('createddate','createdby','modifieddate','modifiedby','createddate_m','createdby_m')")
-    assert cols == ("status_code:character,b_korg:numeric,amount:numeric,account_number:numeric,"
-                    "effective_date:timestamp without time zone,extra_note:text")   # header names; copybook types (X(1) with 1-char values -> char,
-                                                                                    # zoned 9(n) -> numeric, date-named column -> timestamp)
+    assert cols == ("status_code:character varying,b_korg:character varying,amount:numeric,account_number:character varying,"
+                    "effective_date:character varying,extra_note:text")   # header names; copybook types (X(n) and unsigned 9(n) -> varchar,
+                                                                           # COMP-3 -> numeric, no date / timestamp conversion)
     assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "20"
     import openpyxl
     report = sorted((repo_dir / "vsam" / "reports").glob("*vsam_06_load_data_report*.xlsx"))[-1]
@@ -152,28 +152,20 @@ def test_wrong_type_value_is_rejected_the_column_keeps_its_copybook_type(repo):
     assert q("SELECT reason || ': ' || detail FROM sweep_ctl.load_rejects WHERE target_table = 'stg_achfile_v'") == "BAD_VALUE: amount = 'n/a'"
 
 
-def test_date_named_columns_become_timestamps_with_sentinels_as_null(repo):
+def test_dates_stay_text_leading_zeros_are_kept_and_varchar_widens_to_the_longest_value(repo):
     repo_dir, data, env = repo
-    # effective_date is X(10) in the copybook but date-named: CYYMMDD values (C=1 -> 20YY), a 0s sentinel -> NULL
+    # effective_date is X(10): values stay as they are (no timestamp, sentinels included); one is longer than 10 -> varchar(12)
+    # account_number is 9(9): unsigned display -> varchar(9), leading zeros kept
     write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv", HDR, [
-        ["A", "104", "1.5", "1001", "1240101", "n"], ["A", "104", "2.5", "1002", "1240229", "n"],
-        ["A", "104", "3.5", "1003", "0000000", "n"], ["A", "104", "4.5", "1004", "0991231", "n"]])
+        ["A", "104", "1.5", "0001001", "1240101", "n"], ["A", "104", "2.5", "0001002", "0000000", "n"],
+        ["A", "104", "3.5", "0001003", "Jan 1 2024", "n"], ["A", "104", "4.5", "0001004", "2024-01-01 x", "n"]])
     run_steps(repo_dir, env, STEPS[:6])
-    assert q("SELECT data_type FROM information_schema.columns WHERE table_schema = 'bss01104' AND table_name = 'stg_achfile_v' "
-             "AND column_name = 'effective_date'") == "timestamp without time zone"
-    assert q("SELECT string_agg(coalesce(effective_date::text, 'NULL'), ',' ORDER BY account_number) FROM bss01104.stg_achfile_v") == \
-        "2024-01-01 00:00:00,2024-02-29 00:00:00,NULL,1999-12-31 00:00:00"
+    assert q("SELECT data_type || '(' || character_maximum_length || ')' FROM information_schema.columns WHERE table_schema = 'bss01104' "
+             "AND table_name = 'stg_achfile_v' AND column_name = 'effective_date'") == "character varying(12)"
+    assert q("SELECT string_agg(effective_date, ',' ORDER BY account_number) FROM bss01104.stg_achfile_v") == \
+        "1240101,0000000,Jan 1 2024,2024-01-01 x"
+    assert q("SELECT string_agg(account_number, ',' ORDER BY account_number) FROM bss01104.stg_achfile_v") == "0001001,0001002,0001003,0001004"
     assert q("SELECT count(*) FROM sweep_ctl.load_rejects") == "0"
-
-
-def test_a_date_column_with_an_unlisted_format_keeps_its_copybook_type(repo):
-    repo_dir, data, env = repo
-    write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv", HDR, [
-        ["A", "104", "1.5", "1001", "Jan 1 2024", "n"], ["A", "104", "2.5", "1002", "2024-02-02", "n"]])
-    run_steps(repo_dir, env, STEPS[:6])
-    assert q("SELECT data_type FROM information_schema.columns WHERE table_schema = 'bss01104' AND table_name = 'stg_achfile_v' "
-             "AND column_name = 'effective_date'") == "character"       # X(10), every value 10 characters -> char(10)
-    assert q("SELECT string_agg(effective_date, ',' ORDER BY account_number) FROM bss01104.stg_achfile_v") == "Jan 1 2024,2024-02-02"
 
 
 def test_guessed_keys_are_reported_but_not_applied(repo):
@@ -212,7 +204,7 @@ def load_summary(repo_dir):
 HDR = ["status_code", "b_korg", "amount", "account_number", "effective_date", "extra_note"]
 
 
-def test_bad_rows_are_rejected_valid_rows_load_and_9999_dates_are_kept(repo):
+def test_bad_rows_are_rejected_and_valid_rows_load(repo):
     repo_dir, data, env = repo
     write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv", HDR, [
         ["A", "104", "1.5", "1001", "2024-01-01", "ok"], ["A", "112", "2.5", "1002", "2024-01-01", "ok"]])
@@ -228,7 +220,7 @@ def test_bad_rows_are_rejected_valid_rows_load_and_9999_dates_are_kept(repo):
     ])
     run_steps(repo_dir, env, STEPS[1:6])
     assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "1"
-    assert q("SELECT effective_date::text FROM bss01112.stg_achfile_v WHERE account_number = 1002") == "9999-12-31 00:00:00"
+    assert q("SELECT effective_date FROM bss01112.stg_achfile_v WHERE account_number = '1002'") == "9999-12-31"
     reasons = q("SELECT string_agg(reason || '=' || n, ',' ORDER BY reason) FROM (SELECT reason, count(*) n FROM sweep_ctl.load_rejects "
                 "WHERE target_table = 'stg_achfile_v' GROUP BY reason) x")
     assert reasons == "ALL_NULL=1,BAD_VALUE=1,PK_BLANK=1,PK_SENTINEL=1"
@@ -261,7 +253,7 @@ def test_unchanged_files_are_skipped_and_changed_ones_reload(repo):
     run_steps(repo_dir, env, ["vsam_02_inventory"])
     r = run_step6(repo_dir, env)
     assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
-    assert q("SELECT status_code FROM bss01104.stg_achfile_v WHERE account_number = 1001") == "B"
+    assert q("SELECT status_code FROM bss01104.stg_achfile_v WHERE account_number = '1001'") == "B"
     assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "5"                # nothing deleted
     assert q("SELECT count(*) FROM bcs.stg_bcsxref_rec_v") == "5"                 # the unchanged keyless table was not touched
 
@@ -271,10 +263,11 @@ def test_a_failing_keyless_load_rolls_back_and_keeps_the_old_snapshot(repo):
     write_snapshot(data, "20240101", "A", range(1, 6), "x", 5)
     run_steps(repo_dir, env, STEPS[:6])
     assert q("SELECT count(*) FROM bcs.stg_bcsxref_rec_v") == "5"
+    q("ALTER TABLE bcs.stg_bcsxref_rec_v ALTER COLUMN ref_id TYPE integer USING ref_id::integer")      # a typed column to reject on
     for f in data.glob("*BCSXREF*"):
         f.unlink()
     write_csv(data / "FDICSWP_SWP_BCSXREF_FLAT_20240301.csv", ["ref_id", "ref_name", "ref_date"],
-              [[1, "new", "2024-03-01"], [2, "new", "not-a-date"], [3, "new", "2024-03-01"]])
+              [[1, "new", "2024-03-01"], [2, "new", "2024-03-01"], ["not-a-number", "new", "2024-03-01"]])
     run_steps(repo_dir, env, ["vsam_02_inventory"])
     r = run_step6(repo_dir, env, "--max-rejects", "1")
     assert r.returncode != 0
@@ -380,7 +373,7 @@ def test_every_mapping_table_exists_in_every_active_schema_even_without_an_s3_fi
     # the copybook table has its copybook columns and its key (BLK-KEY group) in every schema
     assert q("SELECT string_agg(column_name || ':' || data_type, ',' ORDER BY ordinal_position) FROM information_schema.columns "
              "WHERE table_schema = 'bss01110' AND table_name = 'stg_blkfund_wrk_rec_v' AND column_name NOT LIKE 'created%' "
-             "AND column_name NOT LIKE 'modified%'") == "blk_fund_id:numeric,blk_korg:numeric,blk_name:character varying,blk_open_dt:numeric"
+             "AND column_name NOT LIKE 'modified%'") == "blk_fund_id:character varying,blk_korg:character varying,blk_name:character varying,blk_open_dt:character varying"
     assert q("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
              "WHERE c.relname = 'stg_blkfund_wrk_rec_v' AND i.indisprimary") == "10"
     s4, s5 = summary_of(out["vsam_04_generate_ddl"]), summary_of(out["vsam_05_apply_ddl"])
