@@ -44,7 +44,7 @@ from sweep_common import (
     norm_col,
 )
 from vsam.common_colmap import effective_columns_meta
-from vsam.vsam_common import get_all_active_schemas, get_korg_override_pkey, load_csv_safe, OUT
+from vsam.vsam_common import get_all_active_schemas, get_korg_override_pkey, load_csv_safe, load_master_copybook_info, OUT
 
 logger = get_logger("vsam_04_generate_ddl", "vsam_04_generate_ddl")
 
@@ -294,6 +294,49 @@ def main():
             "schema_col": sc_display,
             "detail": f"{pk_desc} | korg={sc_display} | copybook={cb_display}"
         })
+
+    # Every table of the mapping workbook must exist in EVERY active schema (the korg value of any row can route it
+    # there), also when no S3 file of that table has been found yet. Such a table is built from its copybook.
+    done_tables = {str(t).lower() for t in targets["target_table"]}
+    active_schemas = get_all_active_schemas()
+    seen_items = set()
+    for item in load_master_copybook_info().values():
+        if id(item) in seen_items:
+            continue
+        seen_items.add(id(item))
+        table = str(item.get("table") or "").lower()
+        only_schema = None
+        if "." in table:                                  # 'schema.table' in the sheet: that schema only
+            only_schema, table = table.split(".", 1)
+        if not table or table in done_tables:
+            continue
+        done_tables.add(table)
+        cb_key = (item.get("copybook") or "").upper().split(".")[0]
+        fields = [f for f in cb_meta.get(cb_key, []) if f.get("is_filler") != "YES"]
+        if not fields:
+            logger.warning(f"[{table}] in the mapping but no copybook columns found ('{item.get('copybook_display')}'): no table generated")
+            report.append({"schema": only_schema or "ALL", "table": table, "status": "SKIPPED", "columns_count": 0, "pk_cols": "",
+                           "schema_col": "", "detail": f"No copybook columns for {item.get('copybook_display')}"})
+            continue
+        cols = [{"col_name": f["col_name"], "field_name": f.get("field_name", ""), "sql_type": f["sql_type"], "is_filler": "NO"} for f in fields]
+        key_cols = [f["col_name"] for f in fields if f.get("is_key") == "YES"] or get_korg_override_pkey("", item.get("filename", ""), "")
+        if key_cols and not all(k in {c["col_name"] for c in cols} for k in key_cols):
+            logger.warning(f"[{table}] key column(s) {', '.join(key_cols)} are not copybook columns: table generated without a key")
+            key_cols = []
+        schemas_for = [only_schema] if only_schema else active_schemas
+        for sch in schemas_for:
+            pre_sql, post_sql = build_table_ddl(sch, table, cols, key_cols)
+            per_schema_pre.setdefault(sch, []).append(pre_sql)
+            if post_sql:
+                per_schema_post.setdefault(sch, []).append(post_sql)
+        logger.warning(f"[{table}] no S3 file mapped: generated from copybook {item.get('copybook_display')} "
+                       f"(copybook column names) in {len(schemas_for)} schema(s). If a file arrives with different headers, "
+                       f"drop the table and re-run Steps 04-05.")
+        report.append({"schema": "ALL" if not only_schema else only_schema, "table": table,
+                       "status": "DDL_OK (FROM_COPYBOOK)" if key_cols else "DDL_OK (FROM_COPYBOOK, NO_PK)",
+                       "columns_count": len(cols), "pk_cols": ", ".join(key_cols) if key_cols else "NONE",
+                       "copybook": item.get("copybook_display"), "schema_col": item.get("korg_display", "NO_KORG"),
+                       "detail": f"{len(schemas_for)} schemas | no S3 file mapped | copybook={item.get('copybook_display')}"})
 
     # Write per-schema table SQL files inside gen_ddl
     all_pre_sql = [CTL_DDL]

@@ -1,4 +1,4 @@
-# SWEEP CLI Command Reference - VSAM Migration Track (v5.7.0)
+# SWEEP CLI Command Reference - VSAM Migration Track (v5.8.0)
 
 Complete command reference for the **VSAM Migration Track** of the SWEEP Unified Data Migration Framework.
 
@@ -203,7 +203,7 @@ Generates consolidated and per-schema PostgreSQL DDL inside `vsam/outputs/gen_dd
 - `all_tables.sql`: `CREATE SCHEMA` and `CREATE TABLE` statements (including all **6 native audit columns**: `createddate`, `createdby`, `modifieddate`, `modifiedby`, `createddate_m`, `createdby_m`).
 - `all_pk.sql`: `ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY` statements.
 - Per-schema files: `<schema>.sql` and `<schema>_pk.sql`.
-- Provisions the fallback **`bcs` schema** alongside all company-specific schemas.
+- **Every table in every active schema.** The korg value of any row can route it to any active schema, so each table of the mapping workbook (`copybook_mapping`, e.g. 59 tables) gets a `CREATE TABLE` in **every active schema of `schema_mapping` including `bcs`** (e.g. 10 schemas = 590 tables; inactive schemas get none - their rows go to `bcs`) and its primary key in each. Tables with a file use the Step 02 column map and Step 03 profile; a table **without an S3 file** is built from its copybook (copybook column names, standard types, key from the KEY group / `korg_overrides`) and logged as `no S3 file mapped` - if a file with different headers arrives later, drop that table and re-run Steps 04-05. A mapping entry whose copybook has no extracted columns is skipped with a warning. A table written as `schema.table` in the sheet goes to that schema only.
 - **Duplicate Column Deduplication**: `build_table_ddl()` deduplicates columns (first occurrence wins). If a copybook defines the same field twice (e.g. `REDEFINES`), only the first occurrence is emitted and a WARNING is logged. Data columns matching any of the 6 native audit column names are automatically de-duplicated.
 - **No special company handling**: AGILETIC is treated like every other source - copybook types and keys; a file without a copybook gets text columns and no key.
 

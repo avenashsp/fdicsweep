@@ -48,7 +48,7 @@ def write_csv(path, header, rows):
 def repo(tmp_path, pg_db):
     dst = tmp_path / "repo"
     shutil.copytree(ROOT, dst, ignore=shutil.ignore_patterns(
-        ".git", "__pycache__", "outputs", "reports", "logs", ".pytest_cache", "tests", ".sweep_bg_jobs.json*"))
+        ".git", "__pycache__", "outputs", "reports", "logs", ".pytest_cache", "tests", ".sweep_bg_jobs.json*", "sweep_latest.log"))
     (dst / "vsam" / "inputs" / "copybooks").mkdir(parents=True, exist_ok=True)
     (dst / "vsam" / "inputs" / "copybooks" / "ACHFILE.txt").write_text(ACH_COPYBOOK)
     data = tmp_path / "data" / "batch"
@@ -352,3 +352,37 @@ def test_step_summaries_show_the_requested_fields_with_accurate_values(repo):
     assert (s6["- inserted"], s6["- rejected"]) == ("60", "0")
     # Step 5 applied the keys: Step 06 only loads data
     assert q("SELECT count(*) FROM pg_index WHERE indrelid = 'bss01104.stg_achfile_v'::regclass AND indisprimary") == "1"
+
+
+BLK_COPYBOOK = """\
+       01  BLK-REC.                                                     00010001
+           05  BLK-KEY.                                                 00020001
+               10  BLK-FUND-ID            PIC 9(6)    VALUE ZERO.       00030001
+               10  BLK-KORG               PIC 9(4)    VALUE ZERO.       00040001
+           05  BLK-DATA.                                                00050001
+               10  BLK-NAME               PIC X(20)   VALUE SPACE.      00060001
+               10  BLK-OPEN-DT            PIC 9(8)    VALUE ZERO.       00070001
+"""
+
+
+def test_every_mapping_table_exists_in_every_active_schema_even_without_an_s3_file(repo):
+    repo_dir, data, env = repo
+    (repo_dir / "vsam" / "inputs" / "copybooks" / "BLKFUND.txt").write_text(BLK_COPYBOOK)     # mapped to stg_blkfund_wrk_rec_v, no S3 file
+    write_snapshot(data, "20240101", "A", range(1, 6), "x", 3)
+    out = run_steps_collect(repo_dir, env, STEPS[:5])
+    from vsam.common_mapping import get_all_active_schemas
+    schemas = sorted(set(get_all_active_schemas()))
+    assert len(schemas) == 10 and "bss01106" not in schemas and "bcs" in schemas                  # the 3 inactive schemas are excluded
+    for table in ("stg_achfile_v", "stg_bcsxref_rec_v", "stg_blkfund_wrk_rec_v"):
+        got = q(f"SELECT string_agg(table_schema, ',' ORDER BY table_schema) FROM information_schema.tables WHERE table_name = '{table}'")
+        assert got.split(",") == schemas, (table, got)
+    assert q("SELECT count(*) FROM information_schema.tables WHERE table_schema IN ('bss01106', 'bss01107', 'bss01120')") == "0"
+    # the copybook table has its copybook columns and its key (BLK-KEY group) in every schema
+    assert q("SELECT string_agg(column_name || ':' || data_type, ',' ORDER BY ordinal_position) FROM information_schema.columns "
+             "WHERE table_schema = 'bss01110' AND table_name = 'stg_blkfund_wrk_rec_v' AND column_name NOT LIKE 'created%' "
+             "AND column_name NOT LIKE 'modified%'") == "blk_fund_id:numeric,blk_korg:numeric,blk_name:character varying,blk_open_dt:numeric"
+    assert q("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+             "WHERE c.relname = 'stg_blkfund_wrk_rec_v' AND i.indisprimary") == "10"
+    s4, s5 = summary_of(out["vsam_04_generate_ddl"]), summary_of(out["vsam_05_apply_ddl"])
+    assert int(s4["tables generated"]) == int(s5["tables applied"]) >= 30 and s4["schemas generated"] == s5["schemas applied"] == "10"
+    assert "no S3 file mapped" in out["vsam_04_generate_ddl"] and "stg_blkfund_wrk_rec_v" in out["vsam_04_generate_ddl"]

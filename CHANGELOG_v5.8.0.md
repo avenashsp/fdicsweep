@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.8.0] - 2026-12-02
+
+### Changed - VSAM tables in every active schema
+- **Step 04 generates every table of the mapping workbook in every active schema** (the korg value of any row can route it to any of them): tables x active schemas of `schema_mapping`, `bcs` included - e.g. 59 tables x 10 schemas = 590. Inactive schemas get none (their rows go to `bcs`). Step 05 applies them and the primary keys, so Step 4's and Step 5's counts show the full set.
+- Before, only sources with an S3 file (Step 02 status READY) got tables. A mapping entry **without an S3 file** is now built from its copybook (copybook column names, standard types, key from the KEY group / `korg_overrides`) and logged as `no S3 file mapped`; if a file with different headers arrives later, drop that table and re-run Steps 04-05. An entry whose copybook has no extracted columns is skipped with a warning; a table written `schema.table` in the sheet goes to that schema only.
+- Test: tables of the mapping exist in all 10 active schemas (none in the inactive ones), with columns and the key in each.
+
+---
+
 ## [5.7.0] - 2026-12-01
 
 VSAM data types, dates, Agiletic and step summaries. The Oracle track is unchanged.
@@ -126,7 +135,7 @@ Oracle Step 06 robust load release. The VSAM track is unchanged apart from the s
 ### Changed
 - `oracle_06_load_data.load_single_file` returns a `LoadOutcome` (status, rows, seconds, error + counts).
 - Staging temp tables live on instance-local storage, so size ~ file size; use `--fast-bulk` for very large initial loads.
-- Version 5.3.0; changelog renamed `CHANGELOG_v5.7.0.md`.
+- Version 5.3.0; changelog renamed `CHANGELOG_v5.8.0.md`.
 
 ---
 
