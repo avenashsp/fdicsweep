@@ -69,6 +69,8 @@ The flag wins over the environment, the environment over the default. `--chunk-r
 
 Step 06 creates the schema once at the start of a run (`CREATE SCHEMA IF NOT EXISTS sweep_stage`, only when cluster staging can be used) and stops with a clear message if the loading role lacks `USAGE` / `CREATE` on it (create it as a privileged user, `GRANT USAGE, CREATE ON SCHEMA sweep_stage TO <loading role>`, or use `--staging temp`). Step 05 creates it too (`sweep_meta.sql`). The schema is ignored by every catalog scan and audit, and the DDL-history event triggers skip it. Re-run Step 05 (without `--skip-meta`) on an existing database to update the event-trigger functions.
 
+Index probes: The foreign-key, key and alternate-key checks of the staged load always probe the target's (or the parent's) index: the staged table is analysed once per chunk (it has no statistics otherwise and the planner would hash-join the WHOLE target, filling the local `pgsql_tmp`), hash and merge joins are switched off around those probes and `SWEEP_ALT_KEY_TEMP_LIMIT_GB` (default 100, `0` = no cap) caps temporary files while they run - the cap needs a privilege some managed-service accounts lack; if it cannot be set the load continues and the limit can be set in the parameter group instead. A foreign key whose parent has no unique index on the referenced columns is not forced (one warning per file). The log line `index-probe guard: ...` names the guarded probes once per file; on a partitioned table that has unique indexes only on its partitions a warning says that alternate-key conflicts cannot be pre-checked. Default chunk size: 1,000,000 rows.
+
 Leftovers of a killed load cannot normally exist (the tables vanish with the transaction), but if any are found:
 
 ```bash

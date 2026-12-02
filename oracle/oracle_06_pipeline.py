@@ -28,13 +28,13 @@ with no bad-row isolation.
 from sweep_common import LOAD_LOG_TABLE, lit, q
 from sweep_loadpipe import (  # re-exported: the Oracle loader and its tests import these from here
     MAX_DUP_ROWS_PRINTED, MAX_REJECT_ROWS_PRINTED, REJECT_TABLE, REJECT_TABLE_DDL, TEXT_TYPES, _cmp,
-    StageNames, ensure_reject_table, load_table_meta, parse_output, persist_failed_file_rejects, probe_trigger_mode, upsert_statements,
+    StageNames, probe_guard_begin, probe_guard_end, ensure_reject_table, load_table_meta, parse_output, persist_failed_file_rejects, probe_trigger_mode, upsert_statements,
 )
 from sweep_s3meta import meta_sql_values
 
 __all__ = [
     "MAX_DUP_ROWS_PRINTED", "MAX_REJECT_ROWS_PRINTED", "REJECT_TABLE", "REJECT_TABLE_DDL", "TEXT_TYPES", "_cmp",
-    "StageNames", "ensure_reject_table", "load_table_meta", "parse_output", "persist_failed_file_rejects", "probe_trigger_mode", "upsert_statements",
+    "StageNames", "probe_guard_begin", "probe_guard_end", "probe_notes", "ensure_reject_table", "load_table_meta", "parse_output", "persist_failed_file_rejects", "probe_trigger_mode", "upsert_statements",
     "build_fast_script", "build_staged_script", "fast_bulk_blockers", "has_constraints", "staged_prologue", "staged_chunk",
     "staged_epilogue", "copy_from_stdin", "load_log_insert", "load_table_meta", "plan_load",
 ]
@@ -162,6 +162,9 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
     head, tail = N.create()
     add(f"{head} {stg}{tail} AS SELECT _row_no, {', '.join(sel)} FROM {raw} r "
         f"WHERE NOT EXISTS (SELECT 1 FROM _rej b WHERE b.row_no = r._row_no);\nTRUNCATE {raw};\n")
+    if plan["fks"] or plan["arbiter"] or plan["alt_keys"]:
+        # statistics for the staged table, once per chunk, before the first statement that probes the target / a parent
+        add(f"ANALYZE {stg};\n")
     # 3. NOT NULL + CHECK in one pass
     tests = [f"CASE WHEN {q(c)} IS NULL THEN {lit('NOT_NULL:' + c)} END" for c in plan["not_null"]]
     tests += [f"CASE WHEN (({ck['expr']})) IS FALSE THEN {lit('CHECK:' + ck['name'])} END" for ck in plan["checks"]]
@@ -170,7 +173,9 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
             f"(SELECT s._row_no, to_jsonb(s) - '_row_no' AS js, array_remove(ARRAY[{', '.join(tests)}], NULL) AS reasons "
             f"FROM {stg} s) x CROSS JOIN LATERAL unnest(x.reasons) AS r;\n")
 
-    # 4. foreign keys
+    # 4. foreign keys. A probe is forced through the parent's index only when the parent HAS a unique index on the
+    # referenced columns (otherwise a nested loop would scan the parent once per staged row): those run inside one guard.
+    fk_sql = []
     for fk in plan["fks"]:
         child = " AND ".join(f"s.{q(c)} IS NOT NULL" for c in fk["cols"])
         match = " AND ".join(f"p.{q(pc)} = s.{q(c)}" for c, pc in zip(fk["cols"], fk["parent_cols"]))
@@ -178,9 +183,15 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
         if fk["self_ref"]:
             extra = (f" AND NOT EXISTS (SELECT 1 FROM {stg} p WHERE "
                      + " AND ".join(f"p.{q(pc)} = s.{q(c)}" for c, pc in zip(fk["cols"], fk["parent_cols"])) + ")")
-        add("INSERT INTO _rej SELECT s._row_no, 'FK_MISSING', "
-            f"{lit(fk['name'] + ' -> ' + fk['parent'] + '(' + ','.join(fk['parent_cols']) + ')')}, to_jsonb(s) - '_row_no' "
-            f"FROM {stg} s WHERE {child} AND NOT EXISTS (SELECT 1 FROM {fk['parent']} p WHERE {match}){extra};\n")
+        fk_sql.append((bool(fk.get("parent_indexed")),
+                       "INSERT INTO _rej SELECT s._row_no, 'FK_MISSING', "
+                       f"{lit(fk['name'] + ' -> ' + fk['parent'] + '(' + ','.join(fk['parent_cols']) + ')')}, to_jsonb(s) - '_row_no' "
+                       f"FROM {stg} s WHERE {child} AND NOT EXISTS (SELECT 1 FROM {fk['parent']} p WHERE {match}){extra};\n"))
+    if any(ix for ix, _ in fk_sql):
+        add(probe_guard_begin() + "".join(sql for ix, sql in fk_sql if ix) + probe_guard_end())
+    for ix, sql in fk_sql:
+        if not ix:
+            add(sql)
 
     # drop everything rejected so far from the staging table
     add(f"DELETE FROM {stg} s WHERE EXISTS (SELECT 1 FROM _rej r WHERE r.row_no = s._row_no);\n")
@@ -197,6 +208,7 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
     # 6. alternate keys already used by a DIFFERENT row of the table
     if plan["alt_keys"] and plan["arbiter"]:
         a_cols = plan["arbiter"]["cols"]
+        add(probe_guard_begin())            # through the alternate-key index of the target (see sweep_loadpipe.probe_guard_begin)
         for key in plan["alt_keys"]:
             join = " AND ".join(f"t.{q(c)} = s.{q(c)}" for c in key["cols"])
             diff = (f"({', '.join('t.' + q(c) for c in a_cols)}) IS DISTINCT FROM "
@@ -204,6 +216,7 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
             add("INSERT INTO _rej SELECT s._row_no, 'ALT_KEY_CONFLICT', "
                 f"{lit('key ' + key['name'] + ' (' + ','.join(key['cols']) + ') is used by another row')}, to_jsonb(s) - '_row_no' "
                 f"FROM {stg} s JOIN {tgt} t ON {join} WHERE {diff};\n")
+        add(probe_guard_end())
         add(f"DELETE FROM {stg} s WHERE EXISTS (SELECT 1 FROM _rej r WHERE r.row_no = s._row_no);\n")
 
     # 7. report what was found (echoed to the client even if the file then fails), then the reject limit
@@ -310,6 +323,30 @@ def fast_bulk_blockers(meta, header_cols):
     if always:
         why.append("file carries GENERATED ALWAYS identity column " + ", ".join(always))
     return why
+
+
+def probe_notes(meta, plan):
+    """
+    (guarded, warnings) for the diagnostic lines of one file: which probes run through an index
+    (`index-probe guard: FK fk_x (parent indexed), alt key ak_y, primary key`) and what could not be pre-checked.
+    """
+    guarded, warnings = [], []
+    for fk in plan["fks"]:
+        if fk.get("parent_indexed"):
+            guarded.append(f"FK {fk['name']} (parent indexed)")
+        else:
+            warnings.append(f"FK {fk['name']} -> {fk['parent']}: no unique index on the referenced columns, probe not forced")
+    if plan["arbiter"] and plan["alt_keys"]:
+        guarded += [f"alt key {k['name']}" for k in plan["alt_keys"]]
+    if plan["arbiter"]:
+        guarded.append("primary key" if plan["arbiter"].get("primary") else f"key {plan['arbiter']['name']}")
+    table = meta.get("table")
+    parent_unique = [i for i in meta.get("indexes", []) if i["unique"] and i["valid"] and i["table"] == table]
+    child_unique = [i for i in meta.get("indexes", []) if i["unique"] and i["valid"] and i["table"] != table]
+    if child_unique and not parent_unique:
+        warnings.append(f"{table}: alternate-key conflicts cannot be pre-checked: no valid unique index on the parent; "
+                        f"{len({i['table'] for i in child_unique})} partition(s) have one ({', '.join(sorted({i['name'] for i in child_unique})[:5])})")
+    return guarded, warnings
 
 
 def load_log_insert(uri, schema, table, size_bytes, file_format, worker_id, s3_meta=None):

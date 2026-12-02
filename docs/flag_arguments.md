@@ -147,7 +147,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | `--reload` | flag | false | Load files again even when their S3 LastModified / ETag / size are unchanged since the last load (upsert on the key, append when there is none) | `--reload` |
 | `--max-rejects` | int | 0 | Oracle Step 06: fail and roll back a file when this many rows are rejected (NOT NULL / CHECK / bad value / FK / alternate-key conflict). `0` (default) = rejected rows never fail a file | `--max-rejects 50` |
 | `--fast-bulk` | flag | false | Oracle Step 06: direct COPY (no temp staging, no bad-row isolation: one bad row fails the file) for a **bare** table - no primary / unique key, foreign key, CHECK, index of any kind (also on partitions) and no user trigger; NOT NULL, identity BY DEFAULT and serial defaults are fine. The table may already hold rows (part files of one table). Any other table uses the staged load and the log names the object that forced it. Also loads smallest to largest instead of parent tables first | `--fast-bulk` |
-| `--chunk-rows` | int | 2000000 | Oracle Step 06: rows per chunk when a big file is staged (one transaction, temp tables emptied after each chunk); `0` = never chunk | `--chunk-rows 1000000` |
+| `--chunk-rows` | int | 1000000 | Oracle Step 06: rows per chunk when a big file is staged (one transaction, temp tables emptied after each chunk); `0` = never chunk | `--chunk-rows 1000000` |
 | `--chunk-min-mb` | float | 256 | Oracle Step 06: only files at least this big (compressed size) are loaded in chunks | `--chunk-min-mb 100` |
 | `--staging` | choice | auto | Step 06 (both tracks): where the big staging tables live - `cluster` = UNLOGGED tables in schema `sweep_stage` (Aurora cluster volume, no WAL), `temp` = TEMP tables on the local disk (pre-5.6), `auto` = cluster for loads of at least `--staging-min-mb`. Env `SWEEP_STAGING`; the flag wins | `--staging cluster` |
 | `--staging-min-mb` | float | 256 | Step 06 (both tracks): `auto` staging threshold in compressed MB (VSAM: the sum of the files of one load). Env `SWEEP_STAGING_MIN_MB` | `--staging-min-mb 100` |
@@ -377,6 +377,7 @@ All parameters can be pre-configured via `sweep.env` located in the root reposit
 | `SWEEP_HEAD_THREADS` | Parallel S3 `HEAD` requests used to compare LastModified / ETag / size of already-loaded files before a load | `16` |
 | `SWEEP_STAGING` | Default for `--staging`: `auto`, `cluster` or `temp` | `auto` |
 | `SWEEP_STAGING_MIN_MB` | Default for `--staging-min-mb` (compressed MB) | `256` |
+| `SWEEP_ALT_KEY_TEMP_LIMIT_GB` | Oracle Step 06: cap (GB) on temporary files while the FK / key / alternate-key probes run (`0` = no cap); a missing privilege is ignored - set `temp_file_limit` in the parameter group then | `100` |
 | `SWEEP_CONNECT_RETRIES` | Retries (exponential backoff) for connection-establishment failures only; statements that actually ran are never retried | `3` |
 | `AWS_DEFAULT_REGION` | AWS Region for S3 buckets | `us-east-2` |
 | `ORACLE_S3_BUCKET` | S3 URI for Oracle track flat files | `s3://your-migration-bucket/oracle-migration-qa/` |

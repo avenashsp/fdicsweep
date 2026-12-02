@@ -21,6 +21,37 @@ MAX_REJECT_ROWS_PRINTED = 1000       # rejected rows echoed back per file (and s
 MAX_DUP_ROWS_PRINTED = 200
 TEXT_TYPES = ("text", "character varying")                  # unbounded text needs no validation / cast
 
+# A staged table is never auto-analysed, so the planner has no statistics for it and prefers hash / merge joins that read the
+# WHOLE target (or FK parent) and spill to the instance's local pgsql_tmp. The key, alternate-key and FK probes therefore run
+# inside probe_guard_begin / probe_guard_end (nested loops through the target's index, temp files capped) after one ANALYZE of
+# the staged table per chunk. Same setting name as in the sweep v7 repo.
+ALT_KEY_TEMP_LIMIT_GB = int(os.getenv("SWEEP_ALT_KEY_TEMP_LIMIT_GB", "100") or 0)      # 0 = no cap
+
+
+def probe_guard_begin(temp_limit_gb=None):
+    """
+    SQL that makes the probes that follow use the target's index: hash / merge joins off (transaction-local) and a cap on
+    temporary files. The cap needs a privilege some managed-service accounts lack: failures are swallowed (the DO block's
+    subtransaction keeps the load's transaction alive); the cap can then be set in the parameter group instead.
+    """
+    gb = ALT_KEY_TEMP_LIMIT_GB if temp_limit_gb is None else int(temp_limit_gb)
+    sql = "SET LOCAL enable_hashjoin = off;\nSET LOCAL enable_mergejoin = off;\n"
+    if gb > 0:
+        sql += ("DO $$ BEGIN PERFORM set_config('sweep.saved_temp_file_limit', current_setting('temp_file_limit'), true); "
+                f"PERFORM set_config('temp_file_limit', '{gb * 1024 * 1024}', true); EXCEPTION WHEN OTHERS THEN NULL; END $$;\n")
+    return sql
+
+
+def probe_guard_end(temp_limit_gb=None):
+    """Restores the planner settings and the temp-file cap that probe_guard_begin changed (to the value that was in force)."""
+    gb = ALT_KEY_TEMP_LIMIT_GB if temp_limit_gb is None else int(temp_limit_gb)
+    sql = "SET LOCAL enable_hashjoin TO DEFAULT;\nSET LOCAL enable_mergejoin TO DEFAULT;\n"
+    if gb > 0:
+        sql += ("DO $$ BEGIN PERFORM set_config('temp_file_limit', coalesce(nullif(current_setting('sweep.saved_temp_file_limit', true), ''), '-1'), true); "
+                "EXCEPTION WHEN OTHERS THEN NULL; END $$;\n")
+    return sql
+
+
 REJECT_TABLE_DDL = f"""
 CREATE TABLE IF NOT EXISTS {REJECT_TABLE} (
     id            bigserial PRIMARY KEY,
@@ -193,7 +224,12 @@ def load_table_meta(schema, table):
         f"(SELECT string_agg(a.attname, ',' ORDER BY u.ord) FROM unnest(conkey) WITH ORDINALITY u(attnum, ord) "
         f" JOIN pg_attribute a ON a.attrelid = conrelid AND a.attnum = u.attnum) AS cols, "
         f"(SELECT string_agg(a.attname, ',' ORDER BY u.ord) FROM unnest(confkey) WITH ORDINALITY u(attnum, ord) "
-        f" JOIN pg_attribute a ON a.attrelid = confrelid AND a.attnum = u.attnum) AS parent_cols "
+        f" JOIN pg_attribute a ON a.attrelid = confrelid AND a.attnum = u.attnum) AS parent_cols, "
+        # the parent has a valid, non-partial, non-expression UNIQUE index whose key columns are exactly the referenced columns
+        f"EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = confrelid AND i.indisunique AND i.indisvalid "
+        f" AND i.indpred IS NULL AND i.indexprs IS NULL AND "
+        f" (SELECT array_agg(k ORDER BY k) FROM unnest(i.indkey::int2[]) WITH ORDINALITY u(k, o) WHERE o <= i.indnkeyatts) "
+        f"  = (SELECT array_agg(c ORDER BY c) FROM unnest(confkey) c)) AS parent_indexed "
         f"FROM pg_constraint WHERE conrelid = {reg} AND contype = 'f' ORDER BY conname")
     triggers = query_db_dicts(
         f"SELECT tgname AS name FROM pg_trigger WHERE tgrelid = {reg} AND NOT tgisinternal AND tgenabled = 'O' ORDER BY tgname")
@@ -216,7 +252,8 @@ def load_table_meta(schema, table):
         "keys": [{"name": k["name"], "primary": flag(k["is_primary"]), "cols": k["cols"].split(",")} for k in keys if k["cols"]],
         "checks": [{"name": c["name"], "expr": c["expr"], "cols": (c["cols"] or "").split(",") if c["cols"] else []} for c in checks],
         "fks": [{"name": f["name"], "parent": f["parent"], "self_ref": flag(f["self_ref"]),
-                 "cols": f["cols"].split(","), "parent_cols": f["parent_cols"].split(",")} for f in fks if f["cols"]],
+                 "cols": f["cols"].split(","), "parent_cols": f["parent_cols"].split(","),
+                 "parent_indexed": flag(f["parent_indexed"])} for f in fks if f["cols"]],
         "triggers": [t["name"] for t in triggers],
         "indexes": [{"name": i["name"], "table": i["on_table"], "primary": flag(i["pk"]), "unique": flag(i["uniq"]),
                      "valid": flag(i["valid"]), "partial": flag(i["partial"]), "expr": flag(i["expr"]),
@@ -274,8 +311,12 @@ def upsert_statements(tgt, header_cols, cols, arbiter, present, identity, stg="_
             on_conflict = f" ON CONFLICT ({arb_list}) DO NOTHING"
         key_join = " AND ".join(f"t.{q(c)} = s.{q(c)}" for c in arbiter["cols"])
         head_sql, tail_sql = (names or StageNames("temp")).create()
-        out.append(f"{head_sql} {existing}{tail_sql} AS SELECT {', '.join('s.' + q(c) for c in arbiter['cols'])} "
-                   f"FROM {stg} s {where} {'AND' if where else 'WHERE'} EXISTS (SELECT 1 FROM {tgt} t WHERE {key_join});\n")
+        # the semi-join against the target runs through its primary-key index (guard around this statement only; the
+        # INSERT ... ON CONFLICT below is an index operation already)
+        out.append(probe_guard_begin()
+                   + f"{head_sql} {existing}{tail_sql} AS SELECT {', '.join('s.' + q(c) for c in arbiter['cols'])} "
+                   f"FROM {stg} s {where} {'AND' if where else 'WHERE'} EXISTS (SELECT 1 FROM {tgt} t WHERE {key_join});\n"
+                   + probe_guard_end())
         ret = ", ".join(q(c) for c in arbiter["cols"])
         e_join = " AND ".join(f"i.{q(c)} = e.{q(c)}" for c in arbiter["cols"])
         e_first = q(arbiter["cols"][0])

@@ -653,7 +653,7 @@ def main():
     o_load.add_argument("--fast-bulk", action="store_true", help="Direct COPY (no staging, no bad-row isolation) for bare tables: no keys, FK, CHECK, indexes or triggers; may already hold rows")
     o_load.add_argument("--staging", choices=["auto", "cluster", "temp"], default=None, help="Where the big staging tables live: cluster (UNLOGGED tables in sweep_stage on the Aurora cluster volume), temp (local disk) or auto (cluster for files >= --staging-min-mb; default auto, env SWEEP_STAGING)")
     o_load.add_argument("--staging-min-mb", type=float, default=None, help="auto staging: files at least this big (compressed MB) use cluster staging (default 256; env SWEEP_STAGING_MIN_MB)")
-    o_load.add_argument("--chunk-rows", type=int, default=None, help="Rows per chunk for staged loads of big files (default 2,000,000; 0 = never chunk)")
+    o_load.add_argument("--chunk-rows", type=int, default=None, help="Rows per chunk for staged loads of big files (default 1,000,000; 0 = never chunk)")
     o_load.add_argument("--chunk-min-mb", type=float, default=None, help="Only files at least this big (compressed MB) are chunked (default 256)")
     o_load.add_argument("--trigger-mode", choices=["auto", "replica", "disable"], default=None, help="How triggers are switched off while loading")
     o_load.add_argument("--bg", action="store_true", help="Run in background daemon")

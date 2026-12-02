@@ -53,7 +53,7 @@ from sweep_common import (
 )
 from oracle.oracle_06_pipeline import (
     build_fast_script, build_staged_script, copy_from_stdin, ensure_reject_table, fast_bulk_blockers, load_log_insert,
-    load_table_meta, parse_output, persist_failed_file_rejects, plan_load, probe_trigger_mode, staged_chunk,
+    load_table_meta, parse_output, persist_failed_file_rejects, plan_load, probe_notes, probe_trigger_mode, staged_chunk,
     staged_epilogue, staged_prologue,
 )
 from sweep_loadpipe import (
@@ -66,7 +66,7 @@ from sweep_platform import atomic_write_json
 logger = get_logger("oracle_06_load_data", "oracle_06_load_data")
 LOCK = threading.Lock()
 MAX_REJECT_ROWS_IN_REPORT = 10000   # rows shown in the Rejected_Rows sheet; all are in sweep_ctl.load_rejects
-DEFAULT_CHUNK_ROWS = 2_000_000    # staged loads of big files run in chunks of this many rows (0 = never chunk)
+DEFAULT_CHUNK_ROWS = 1_000_000    # staged loads of big files run in chunks of this many rows (0 = never chunk)
 DEFAULT_CHUNK_MIN_MB = 256         # files at least this big (compressed size) are loaded in chunks
 DEFAULT_MAX_REJECTS = 0       # 0 = valid rows always load; the file fails only on technical errors (--max-rejects N to fail at N rejects)
 COL_CACHE = {}
@@ -288,6 +288,11 @@ def load_single_file(job, worker_id, region=AWS_REGION, dry_run=False, max_rejec
             logger.info(f"[Worker {worker_id}] Started stream: {name} ({format_size_actual(size_mb_val)}) -> {schema}.{table} "
                         f"({path} load, {how}; triggers off via {trigger_mode}"
                         f"{f'; chunks of {chunk_rows:,} rows' if chunked else ''}; staging: {stage_mode} because {stage_why})")
+            guarded, probe_warnings = probe_notes(meta, plan)
+            if guarded:
+                logger.info(f"[Worker {worker_id}] index-probe guard: {', '.join(guarded)}")
+            for w in probe_warnings:
+                logger.warning(f"[Worker {worker_id}] {w}")
             for skipped in plan["skipped_checks"]:
                 logger.warning(f"[Worker {worker_id}] CHECK {skipped} references columns that are not in the file; the table still enforces it")
             if not chunked:

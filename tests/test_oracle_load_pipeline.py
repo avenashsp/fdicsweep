@@ -498,3 +498,65 @@ def test_the_stage_schema_check_and_cleanup_command(pg_db, capsys):
     assert _no_stage_tables() == "0" and "dropped _raw_dead" in capsys.readouterr().out
     assert sweep.cmd_cleanup_stage(argparse.Namespace(dry_run=False, lock_timeout="2s")) == 0     # nothing left: exit 0
     assert sweep.cmd_cleanup_stage(argparse.Namespace(dry_run=False, lock_timeout="two seconds")) == 2
+
+
+# ---------------------------------------------------------------- index probes (5.8.0 fix)
+def test_parent_indexed_is_true_for_a_valid_unique_index_and_false_when_it_is_invalid():
+    _t("pw", "parent", "id int, v text")
+    c.run_psql("ALTER TABLE pw.parent ADD CONSTRAINT parent_pk PRIMARY KEY (id)")
+    _t("pw", "child", "id int primary key, pid int")
+    c.run_psql("ALTER TABLE pw.child ADD CONSTRAINT fk_child FOREIGN KEY (pid) REFERENCES pw.parent(id)")
+    assert pl.load_table_meta("pw", "child")["fks"][0]["parent_indexed"] is True
+    c.run_psql("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'pw.parent_pk'::regclass")
+    assert pl.load_table_meta("pw", "child")["fks"][0]["parent_indexed"] is False
+
+
+def test_a_partitioned_table_with_unique_indexes_only_on_partitions_is_reported(gz_file, caplog):
+    c.run_psql("CREATE SCHEMA IF NOT EXISTS px; DROP TABLE IF EXISTS px.t CASCADE; "
+               "CREATE TABLE px.t (id int, d int, v text) PARTITION BY RANGE (d); "
+               "CREATE TABLE px.t1 PARTITION OF px.t FOR VALUES FROM (0) TO (100); CREATE UNIQUE INDEX uq_child ON px.t1 (id, d)")
+    meta_ = pl.load_table_meta("px", "t")
+    plan, _ = pl.plan_load(meta_, ["id", "d", "v"])
+    assert plan["arbiter"] is None                                           # no valid unique index on the parent
+    _, warnings = pl.probe_notes(meta_, plan)
+    assert len(warnings) == 1 and "no valid unique index on the parent; 1 partition(s) have one" in warnings[0] and "uq_child" in warnings[0]
+    with caplog.at_level("WARNING"):
+        o = _load(gz_file, "a.csv.gz", "id,d,v\n1,5,a\n", "px", "t")
+    assert o.status == "SUCCESS" and sum("cannot be pre-checked" in r.message for r in caplog.records) == 1
+
+
+def test_the_loader_logs_the_guarded_probes_once_per_file(gz_file, caplog):
+    c.run_psql("CREATE SCHEMA IF NOT EXISTS py; DROP TABLE IF EXISTS py.child, py.parent CASCADE; "
+               "CREATE TABLE py.parent (id int PRIMARY KEY); INSERT INTO py.parent VALUES (1); "
+               "CREATE TABLE py.child (id int PRIMARY KEY, code text UNIQUE, pid int REFERENCES py.parent(id))")
+    with caplog.at_level("INFO"):
+        o = _load(gz_file, "a.csv.gz", "id,code,pid\n1,a,1\n2,b,1\n3,c,9\n", "py", "child", chunk_rows=2, chunk_min_mb=0)
+    assert (o.status, o.inserted, o.rejected) == ("SUCCESS", 2, 1), o.error
+    lines = [r.message for r in caplog.records if "index-probe guard:" in r.message]
+    assert len(lines) == 1 and "FK child_pid_fkey (parent indexed)" in lines[0] and "alt key child_code_key" in lines[0] and "primary key" in lines[0]
+
+
+def test_guarded_probes_use_the_target_index_no_hash_or_merge_join_and_no_temp_files(pg_db):
+    from sweep_loadpipe import probe_guard_begin, probe_guard_end
+    c.run_psql("CREATE SCHEMA IF NOT EXISTS pz; DROP TABLE IF EXISTS pz.t, pz.parent CASCADE; "
+               "CREATE TABLE pz.parent (id int PRIMARY KEY); INSERT INTO pz.parent SELECT generate_series(1, 20000); "
+               "CREATE TABLE pz.t (id int, d int, code text, pid int, UNIQUE (code, d), PRIMARY KEY (id, d)) PARTITION BY RANGE (d); "
+               "CREATE TABLE pz.t1 PARTITION OF pz.t FOR VALUES FROM (0) TO (50); CREATE TABLE pz.t2 PARTITION OF pz.t FOR VALUES FROM (50) TO (100); "
+               "INSERT INTO pz.t SELECT g, g % 100, 'c' || g, g FROM generate_series(1, 20000) g")
+    script = (
+        "\\set ON_ERROR_STOP on\n\\pset tuples_only on\n\\pset format unaligned\nBEGIN;\n"
+        "CREATE TEMP TABLE _stg AS SELECT g AS id, g % 100 AS d, 'c' || (g + 5) AS code, g AS pid, g AS _row_no FROM generate_series(1, 100000) g;\n"
+        "ANALYZE _stg;\n" + probe_guard_begin() +
+        "EXPLAIN (COSTS OFF) SELECT s._row_no FROM _stg s JOIN pz.t t ON t.code = s.code AND t.d = s.d WHERE (t.id, t.d) IS DISTINCT FROM (s.id, s.d);\n"
+        "EXPLAIN (COSTS OFF) SELECT s._row_no FROM _stg s WHERE NOT EXISTS (SELECT 1 FROM pz.parent p WHERE p.id = s.pid);\n"
+        "EXPLAIN (COSTS OFF) SELECT s.id FROM _stg s WHERE EXISTS (SELECT 1 FROM pz.t t WHERE t.id = s.id AND t.d = s.d);\n"
+        + probe_guard_end() + "ROLLBACK;\n")
+    res = c.run_psql_script(script)
+    assert res.returncode == 0, res.stderr
+    assert "Hash Join" not in res.stdout and "Merge Join" not in res.stdout and "Hash Anti Join" not in res.stdout \
+        and "Hash Semi Join" not in res.stdout and "Merge Anti Join" not in res.stdout and "Merge Semi Join" not in res.stdout, res.stdout
+    assert "Index" in res.stdout                                                             # probes go through the target's indexes
+    before = int(_q("SELECT temp_bytes FROM pg_stat_database WHERE datname = current_database()"))
+    ok = c.run_psql_script(script.replace("EXPLAIN (COSTS OFF) ", "").replace("\\pset tuples_only on\n", "\\pset tuples_only on\n"))
+    assert ok.returncode == 0, ok.stderr
+    assert int(_q("SELECT temp_bytes FROM pg_stat_database WHERE datname = current_database()")) - before < 50 * 1024 * 1024   # no pgsql_tmp spill
