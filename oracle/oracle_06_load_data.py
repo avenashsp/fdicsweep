@@ -45,6 +45,7 @@ from sweep_common import (
     run_psql,
     run_psql_script,
     run_psql_script_stream,
+    run_load_with_retries,
     norm_col,
     q,
     lit,
@@ -305,15 +306,18 @@ def load_single_file(job, worker_id, region=AWS_REGION, dry_run=False, max_rejec
             # one transaction; the rows are staged chunk by chunk, which keeps memory and sort work chunk-sized. (The DISK
             # space of dropped / truncated staging tables is only returned at COMMIT - that is why big files stage in
             # UNLOGGED tables on the cluster volume, see StageNames.)
-            res = run_psql_script_stream(
-                chunked_script(staged_prologue(schema, table, header_cols, meta, trigger_mode, names), copy_from_stdin(header_cols, names),
-                               lambda ci: staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci, names),
-                               staged_epilogue(schema, table, meta, trigger_mode, uri, log_sql, names),
-                               stream_argv(uri, region), chunk_rows,
-                               on_chunk=lambda ci, n: logger.info(f"[Worker {worker_id}] {name}: chunk {ci} streamed ({n:,} rows)")),
-                options=load_options)
+            def attempt():       # a fresh S3 stream and script generator for every attempt
+                return run_psql_script_stream(
+                    chunked_script(staged_prologue(schema, table, header_cols, meta, trigger_mode, names), copy_from_stdin(header_cols, names),
+                                   lambda ci: staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci, names),
+                                   staged_epilogue(schema, table, meta, trigger_mode, uri, log_sql, names),
+                                   stream_argv(uri, region), chunk_rows,
+                                   on_chunk=lambda ci, n: logger.info(f"[Worker {worker_id}] {name}: chunk {ci} streamed ({n:,} rows)")),
+                    options=load_options)
         else:
-            res = run_psql_script(script, options=load_options)
+            def attempt():
+                return run_psql_script(script, options=load_options)
+        res = run_load_with_retries(attempt, label=f"[Worker {worker_id}] {name}", log=logger)
         sec = round(time.time() - t0, 2)
         counts, summary, reject_rows = parse_output(res.stdout)
         extra = dict(rejected=counts.get("rejected", 0), duplicates=counts.get("dup", 0), read=counts.get("raw", 0),

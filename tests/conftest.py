@@ -64,3 +64,9 @@ def gz_file(tmp_path):
             fh.write(text)
         return p
     return make
+
+
+@pytest.fixture(autouse=True)
+def _no_file_retry_wait(monkeypatch):
+    """A file load that fails on a network error is retried (5.8.5); tests must not sit through the real wait."""
+    monkeypatch.setattr(sweep_common, "FILE_RETRY_WAIT", 0)

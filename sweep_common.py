@@ -19,7 +19,7 @@ from pathlib import Path
 
 from sweep_platform import make_symlink, group_popen_kwargs, kill_process_group
 
-__version__ = "5.8.4"
+__version__ = "5.8.5"
 
 def get_next_version(current_ver: str) -> str:
     """
@@ -654,6 +654,52 @@ def run_psql_script_stream(segments, *, options=None, timeout=None, dbname=None)
         err = (err + "\n" if err else "") + f"data feed failed: {feeder_error[0]}"
     rc = proc.returncode if not feeder_error else (proc.returncode or 1)
     return subprocess.CompletedProcess(args, rc, out, err)
+
+
+FILE_RETRIES = int(os.getenv("SWEEP_FILE_RETRIES", "2"))          # extra attempts of a file load after a transient failure
+FILE_RETRY_WAIT = int(os.getenv("SWEEP_FILE_RETRY_WAIT", "30"))   # seconds before the next attempt (x attempt number)
+
+# Failures of a file load that are the network / server and not the data. A file load is ONE transaction, so a failed
+# attempt has rolled back completely and loading the file again from the start is safe.
+_TRANSIENT_LOAD_ERRORS = _TRANSIENT_CONNECT_ERRORS + (
+    "data feed failed", "source stream failed", "download failed", "connection reset", "connection broken",
+    "connection was closed", "endpoint connection error", "could not connect to the endpoint", "read timeout",
+    "unexpected end of file",                                     # gzip: the S3 stream ended early
+    "connection to server was lost", "ssl connection has been closed unexpectedly", "server closed the connection unexpectedly",
+    "could not receive data from server", "terminating connection due to administrator command",
+    "the database system is shutting down", "terminating connection due to conflict with recovery",
+)
+
+
+def is_transient_load_error(stderr_text):
+    low = (stderr_text or "").lower()
+    return any(m in low for m in _TRANSIENT_LOAD_ERRORS)
+
+
+def run_load_with_retries(attempt, *, label, retries=None, wait=None, log=None):
+    """
+    Runs `attempt()` (returns a CompletedProcess of one whole file load) and, when it fails with a transient network /
+    server error (S3 stream reset, lost or terminated connection), runs it again from the start, up to `retries`
+    more times (SWEEP_FILE_RETRIES, default 2; 0 = never) waiting `wait` x attempt-number seconds (SWEEP_FILE_RETRY_WAIT,
+    default 30). Data errors (rejects over the limit, count mismatch, constraint errors) and timeouts are never retried.
+    Only stderr is examined: stdout carries row data. `attempt` must build everything afresh (a stream is consumed).
+    The CompletedProcess gets `.attempts` (how many runs were needed).
+    """
+    retries = FILE_RETRIES if retries is None else retries
+    wait = FILE_RETRY_WAIT if wait is None else wait
+    n = 1
+    while True:
+        res = attempt()
+        if res.returncode != 0 and n <= retries and is_transient_load_error(res.stderr):
+            reason = " ".join((res.stderr or "").split())[:300]
+            (log or logging.getLogger("sweep")).warning(
+                f"{label}: attempt {n} failed with a transient error, reloading the file from the start "
+                f"(attempt {n + 1} of {retries + 1}) in {wait * n}s - {reason}")
+            time.sleep(wait * n)
+            n += 1
+            continue
+        res.attempts = n
+        return res
 
 
 def run_psql(cmd_or_sql, is_file=False, capture=True, extra_env=None, tuples_only=False, unaligned=False,

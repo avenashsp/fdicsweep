@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.8.5] - 2026-12-03
+
+### Added - automatic file retry (Oracle and VSAM Step 06)
+- A file load that fails on a **transient network / server error** is now reloaded from the start, up to `SWEEP_FILE_RETRIES` more times (default **2**; `0` = never) with a growing pause (`SWEEP_FILE_RETRY_WAIT`, default 30 s, then 60 s). Transient means: S3 stream reset / `download failed` / `data feed failed` / gzip `unexpected end of file`, and a lost or terminated connection (`connection to server was lost`, `SSL connection has been closed unexpectedly`, `terminating connection due to administrator command`, server shutting down). A file load is one transaction, so the failed attempt has rolled back completely and a retry is safe; every attempt gets a fresh S3 stream.
+- Never retried: data errors (rejects over `--max-rejects`, row-count check, constraint / type errors) and `SWEEP_LOAD_TIMEOUT` expiry. Only stderr is examined (stdout carries row data). `sweep.py stop` ends the whole job process group, so a stopped job does not retry.
+- Each retry is logged as a warning (`attempt 1 failed with a transient error, reloading the file from the start (attempt 2 of 3) in 30s - <reason>`); the file is FAILED only after the last attempt.
+- Tests: error classification, retry loop (success on retry, give-up with growing waits, data errors / `0` never retried, stdout ignored, defaults + env), and three real loads whose S3 stream breaks once (chunked, single pass) or always.
+
+---
+
 ## [5.8.4] - 2026-12-03
 
 ### Changed - no time cap on a single file load

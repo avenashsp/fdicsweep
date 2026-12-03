@@ -55,6 +55,7 @@ from sweep_common import (
     query_db_rows,
     run_psql,
     run_psql_script,
+    run_load_with_retries,
 )
 from sweep_loadpipe import (
     DEFAULT_STAGING_MIN_MB, REJECT_TABLE, StageNames, choose_staging, ensure_reject_table, ensure_stage_schema, load_table_meta,
@@ -470,7 +471,9 @@ def run_unit(table, specs, worker_id, run, tg_prof):
                 "names": stage_names}
         logger.info(f"[Worker {worker_id}] Started: {names} -> {table} ({'upsert on ' + ', '.join(info['arbiter']) if info['arbiter'] else 'snapshot replace, no key'}; "
                     f"staging: {stage_mode} because {stage_why})")
-        res = run_psql_script(build_unit_script(unit), options=PSQL_LOAD_OPTIONS)
+        unit_sql = build_unit_script(unit)
+        res = run_load_with_retries(lambda: run_psql_script(unit_sql, options=PSQL_LOAD_OPTIONS),
+                                    label=f"[Worker {worker_id}] {names}", log=logger)
         sec = round(time.time() - t0, 2)
         counts_raw, summary, rows = parse_output(res.stdout)
         counts = parse_counts(counts_raw) if counts_raw else {}
