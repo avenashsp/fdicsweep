@@ -1,4 +1,4 @@
-# SWEEP CLI Command Reference - Oracle Migration Track (v5.8.3)
+# SWEEP CLI Command Reference - Oracle Migration Track (v5.8.4)
 
 Complete command reference for the **Oracle Migration Track** of the SWEEP Unified Data Migration Framework.
 
@@ -272,7 +272,7 @@ python3 -m oracle.oracle_06_load_data --workers 4 --bg
 * **Staging (`--staging auto|cluster|temp`, `--staging-min-mb 256`)**: the big staging tables (`_raw`, `_stg`, `_existing`) are TEMP tables on the instance's small local disk (`temp`) or UNLOGGED tables in the schema `sweep_stage` on the Aurora cluster volume (`cluster`). `auto` (default) uses `cluster` for files of at least 256 MB (compressed) and `temp` for smaller ones. The tables are created inside the file's transaction (a failure rolls them back, a success drops them). The log line says which was used (`staging: cluster because 4,600 MB >= 256 MB`), `File_Execution_Details` has a `staging` column and the summary counts the cluster-staged files. Leftovers: `python3 sweep.py cleanup-stage [--dry-run]`. Details: README, *Staging of big files*.
 * **`--fast-bulk`**: direct `COPY` (**no temp staging**) for a **bare table**: no primary / unique key, foreign key, CHECK, **index of any kind** (unique or not, partial, expression, valid or invalid, also on the partitions of a partitioned table) and no **user trigger** (enabled or disabled), and the file must not carry a `GENERATED ALWAYS` identity column. The table **may already hold rows**, so the part files of one table (`BROKERACCOUNTDETAIL_202345.csv.gz`, `_202350`, ...) all take the fast path, also in parallel workers. NOT NULL columns, identity `BY DEFAULT` and serial defaults do not block it (COPY enforces NOT NULL itself - one NULL fails that file, which rolls back; a retry works). Any other table uses the staged load, and the log names the object that forced it (`--fast-bulk skipped for schema.table - using the staged load: table has index idx_x`). Reported rows are the rows copied by that file.
 * **Atomicity**: each file is one transaction (staging, validation, upsert, `load_log` row, `COMMIT`); a failed or truncated stream leaves no rows behind. File names are shell-quoted, so keys with spaces, quotes or `;` are safe.
-* **Safety**: a failed "is the table empty?" / "does it have a PK?" lookup fails the file instead of guessing. Each file is bounded by `SWEEP_LOAD_TIMEOUT` (default 6 h). PostgreSQL 16 or later is required (`pg_input_is_valid`).
+* **Safety**: a failed "is the table empty?" / "does it have a PK?" lookup fails the file instead of guessing. A file load has no time limit by default (optional cap: `SWEEP_LOAD_TIMEOUT`, seconds). PostgreSQL 16 or later is required (`pg_input_is_valid`).
 * **Exit code**: non-zero if any file failed
 * **Report**: `oracle/reports/<db>_oracle_06_load_data_report_<timestamp>.xlsx`
 * **Log**: `oracle/logs/<db>_oracle_06_load_data_<timestamp>.log`
@@ -369,7 +369,7 @@ python3 sweep.py oracle load-data --min-size-mb 100 --max-size-mb 1000 --workers
 python3 sweep.py oracle load-data --min-size-mb 1000 --workers 2 --bg
 ```
 
-### Step 06 options (v5.8.3)
+### Step 06 options (v5.8.4)
 
 ```bash
 python3 sweep.py oracle load-data                           # default: rejected rows never fail a file (--max-rejects 0)

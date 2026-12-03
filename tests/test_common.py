@@ -6,7 +6,7 @@ import sweep_common as c
 
 
 def test_version_is_5_2_1():
-    assert c.__version__ == "5.8.3"
+    assert c.__version__ == "5.8.4"
 
 
 @pytest.mark.parametrize("line,expected", [
@@ -138,3 +138,12 @@ def test_user_facing_text_says_python3_not_python():
             if re.search(r"""["'`][^"'`]*\bpython (sweep|sweep_bg|-m|oracle|vsam)\b""", line):
                 bad.append(f"{f.name}:{n}: {line.strip()}")
     assert not bad, "\n".join(bad)
+
+
+def test_file_load_has_no_time_limit_by_default_and_the_env_var_sets_one():
+    import subprocess, sys
+    code = "import sweep_common as c; print(c.LOAD_TIMEOUT)"
+    env = {k: v for k, v in __import__("os").environ.items() if k != "SWEEP_LOAD_TIMEOUT"}
+    assert subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True).stdout.strip() == "0"
+    env["SWEEP_LOAD_TIMEOUT"] = "3600"
+    assert subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True).stdout.strip() == "3600"

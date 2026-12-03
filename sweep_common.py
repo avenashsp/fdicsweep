@@ -19,7 +19,7 @@ from pathlib import Path
 
 from sweep_platform import make_symlink, group_popen_kwargs, kill_process_group
 
-__version__ = "5.8.3"
+__version__ = "5.8.4"
 
 def get_next_version(current_ver: str) -> str:
     """
@@ -558,7 +558,7 @@ def run_subprocess_checked(args, *, input_text=None, env=None, capture=True, tim
         raise RuntimeError(f"{what} execution failed (code {res.returncode}): {err}")
 
 
-LOAD_TIMEOUT = int(os.getenv("SWEEP_LOAD_TIMEOUT", "21600"))  # 6h per file; 0 disables
+LOAD_TIMEOUT = int(os.getenv("SWEEP_LOAD_TIMEOUT", "0"))  # seconds per file load; 0 (default) = no limit, a file takes as long as it needs
 
 
 def run_psql_script(script_text, *, options=None, timeout=None, retries=CONNECT_RETRIES, dbname=None):

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.8.4] - 2026-12-03
+
+### Changed - no time cap on a single file load
+- `SWEEP_LOAD_TIMEOUT` now defaults to `0` = **no limit** (was 6 h): a single file load, Oracle or VSAM, takes as long as it needs. Set `SWEEP_LOAD_TIMEOUT=<seconds>` to bring a cap back; on expiry psql and its S3/gzip pipeline are still killed together. `statement_timeout` / `lock_timeout` were already 0 for loads; `SWEEP_PSQL_TIMEOUT` (2 h, ordinary psql calls) is unchanged.
+- A hung load (stalled S3 stream, lock wait) no longer ends by itself; stop the job with the job-control `stop` command.
+- Test: the default is no limit and the env var still sets a cap.
+
+---
+
 ## [5.8.3] - 2026-12-03
 
 ### Changed - integer COMP-3 and signed DISPLAY fields are varchar too

@@ -298,8 +298,8 @@ def load_single_file(job, worker_id, region=AWS_REGION, dry_run=False, max_rejec
             if not chunked:
                 script = build_staged_script(schema, table, header_cols, stream_cmd, meta, plan, trigger_mode, max_rejects, uri, log_sql, names)
 
-        # High-performance bulk load options. psql runs in its own process group, with a hard
-        # timeout (SWEEP_LOAD_TIMEOUT) that also kills the S3/gzip pipeline it spawned.
+        # High-performance bulk load options. psql runs in its own process group (no time limit by
+        # default; an optional SWEEP_LOAD_TIMEOUT kills it together with the S3/gzip pipeline it spawned).
         load_options = "-c synchronous_commit=off -c statement_timeout=0 -c lock_timeout=0"
         if chunked:
             # one transaction; the rows are staged chunk by chunk, which keeps memory and sort work chunk-sized. (The DISK
