@@ -1,4 +1,4 @@
-"""VSAM column types: standard mapping, varchar(n) for X(n) / unsigned 9(n), widening to the longest value, no date conversion."""
+"""VSAM column types: standard mapping, varchar(n) for X(n) / integer COMP-3 and DISPLAY fields, widening to the longest value, no date conversion."""
 import pandas as pd
 
 from vsam.common_copybook import sql_type
@@ -9,12 +9,14 @@ def meta(name, sql_type, field=None):
     return {"col_name": name, "header": name, "field_name": field or name.upper(), "sql_type": sql_type, "is_filler": "NO"}
 
 
-def test_unsigned_integer_display_is_varchar_and_the_rest_keeps_the_standard_mapping():
+def test_integer_comp3_and_display_fields_are_varchar_and_the_rest_keeps_the_standard_mapping():
     assert sql_type("X(5)", "") == "varchar(5)" and sql_type("A(3)", "") == "varchar(3)"
     assert sql_type("9(7)", "") == "varchar(7)" and sql_type("9(18)", "DISPLAY") == "varchar(18)"
-    assert sql_type("S9(7)", "") == "numeric(7,0)" and sql_type("9(5)V99", "") == "numeric(7,2)"
+    assert sql_type("S9(7)", "") == "varchar(7)" and sql_type("9(5)V99", "") == "numeric(7,2)"
     assert sql_type("9(7)", "COMP") == "integer" and sql_type("S9(4)", "COMP") == "smallint" and sql_type("9(9)", "COMP") == "bigint"
-    assert sql_type("9(5)", "COMP-3") == "numeric(5,0)" and sql_type("S9(5)V9(2)", "COMP-3") == "numeric(7,2)"
+    assert sql_type("9(5)", "COMP-3") == "varchar(5)" and sql_type("S9(5)V9(2)", "COMP-3") == "numeric(7,2)"
+    assert sql_type("S9(07)", "COMP-3") == "varchar(7)" and sql_type("S9(07)", "COMPUTATIONAL-3") == "varchar(7)"   # STMTDT / STARTDT style fields
+    assert sql_type("S9(7)", "COMP") == "integer" and sql_type("S9(7)V99", "") == "numeric(9,2)"
 
 
 def test_varchar_columns_are_widened_to_the_exact_longest_value():

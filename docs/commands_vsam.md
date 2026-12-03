@@ -1,4 +1,4 @@
-# SWEEP CLI Command Reference - VSAM Migration Track (v5.8.2)
+# SWEEP CLI Command Reference - VSAM Migration Track (v5.8.3)
 
 Complete command reference for the **VSAM Migration Track** of the SWEEP Unified Data Migration Framework.
 
@@ -165,7 +165,7 @@ python3 -m vsam.vsam_02_inventory --company FDIC
 Reads actual CSV data from S3 to verify candidate primary keys, profile data types using exact column headers from line 1 (`header=0`), and classify schema columns. Processes the single latest version per file:
 - **Sentinel & Blank Record Filtering**: Completely ignores and purges records where all column values are NULL, empty strings `""`, whitespace `'   '`, sentinel placeholder values (`"9"`, `"9999"`, `"9999-99-99"`, `"9999_99_99"`, `"999999"`), or literal nulls (`nan`, `none`, `null`). They are excluded from analysis, never counted in `rows_checked` or `rows_total`, and never evaluated for PK uniqueness or type errors. Files with only invalid/sentinel data rows are classified as **`EMPTY_NO_DATA`**.
 - **No Synthetic `col_1`/`col_2`**: Reads line 1 as headers (`header=0`) to map true column names directly.
-- **Standard types.** Types come from the copybook (Step 01 mapping): `PIC X(n)`/`A(n)` and unsigned display `PIC 9(n)` -> `varchar(n)` (text: leading zeros are kept, trailing spaces trimmed on load); COMP-3 (packed) and zoned DISPLAY `S9(p)V9(s)` / `9(p)V9(s)` -> `numeric(p+s, s)`; COMP/COMP-4/COMP-5/BINARY `S9(1-4)` -> `smallint`, `S9(5-9)` -> `integer`, `S9(10-18)` -> `bigint` (an unsigned 9-digit one -> `bigint`); COMP-1 -> `real`; COMP-2 -> `double precision`. Never float for decimals. **No date or timestamp conversion exists:** date fields load as the text/number their copybook type says.
+- **Standard types.** Types come from the copybook (Step 01 mapping): `PIC X(n)`/`A(n)` and every **integer** field without `V` that is COMP-3 or DISPLAY, signed or not (`S9(07) COMP-3`, `S9(5)`, `9(7)`) -> `varchar(n)` (text: leading zeros kept, trailing spaces trimmed on load, so a date such as `2024-01-15` in a packed field loads as it is); fields **with decimals** (`S9(p)V9(s)` COMP-3 or zoned) -> `numeric(p+s, s)`; COMP/COMP-4/COMP-5/BINARY `S9(1-4)` -> `smallint`, `S9(5-9)` -> `integer`, `S9(10-18)` -> `bigint` (an unsigned 9-digit one -> `bigint`); COMP-1 -> `real`; COMP-2 -> `double precision`. Never float for decimals. **No date or timestamp conversion exists.**
 - **The data only decides one thing: widening.** A `varchar(n)` column whose file has a value longer than n becomes `varchar(longest value length)` (exact, trailing spaces ignored; no `char(n)`). Wrong-type values in other columns are **not** turned into text: Step 06 rejects them (`BAD_VALUE`) and Step 03 counts the column under "columns with type mismatches".
 - **Korg / Schema Column Extraction**:
   - Extracted directly from the `korg` column in the `copybook_mapping` sheet of `vsam_master_mapping.xlsx`.

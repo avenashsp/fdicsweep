@@ -73,8 +73,9 @@ def sql_type(pic, usage):
     """
     Standard COBOL -> PostgreSQL mapping:
       PIC X(n) / A(n)                         varchar(n)  (Step 03 widens it to the longest value found)
-      PIC 9(n) unsigned integer DISPLAY       varchar(n)  (text: leading zeros are kept; Step 03 widens it likewise)
-      PIC S9(p)V9(s) COMP-3 and zoned DISPLAY numeric(p+s, s)   (never float / real)
+      integer fields without V that are COMP-3 or DISPLAY, signed or not (S9(7) COMP-3, S9(5), 9(7))
+                                              varchar(n)  (text: leading zeros kept, dates / odd values load as they are; Step 03 widens it)
+      PIC S9(p)V9(s) COMP-3 and zoned DISPLAY with decimals  numeric(p+s, s)   (never float / real)
       COMP / COMP-4 / COMP-5 / BINARY         S9(1-4) smallint, S9(5-9) integer, S9(10-18) bigint
                                               (an unsigned 9-digit one is bigint: it can exceed 2,147,483,647)
       COMP-1 real, COMP-2 double precision
@@ -91,8 +92,8 @@ def sql_type(pic, usage):
         tot = ints + scale
         if tot == 0:
             return "text"
-        if scale == 0 and "S" not in p and u not in ("COMP", "COMP-3", "COMP-4", "COMP-5"):
-            return f"varchar({tot})"                                    # unsigned integer DISPLAY: keep the digits as text
+        if scale == 0 and u not in ("COMP", "COMP-4", "COMP-5"):
+            return f"varchar({tot})"                                    # integer COMP-3 / DISPLAY (signed or not): kept as text
         if u in ("COMP", "COMP-4", "COMP-5") and scale == 0:           # binary integer
             if tot <= 4:
                 return "smallint"

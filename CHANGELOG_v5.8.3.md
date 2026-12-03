@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.8.3] - 2026-12-03
+
+### Changed - integer COMP-3 and signed DISPLAY fields are varchar too
+- **Every integer field without `V` that is COMP-3 or DISPLAY becomes `varchar(n)`, signed or not** (`PIC S9(07) COMP-3`, `PIC S9(5)`, `PIC 9(7)`). Fields such as `STMTDT` / `STARTDT` that carry values like `2024_01_15` or `2024-01-15` therefore load unchanged instead of being rejected as `BAD_VALUE` by a `numeric(7,0)` column. No field names are involved; Step 03 widens the column to the longest value in the file (`varchar(10)` for `2024-01-15`).
+- Fields **with decimals** (`S9(7)V99 COMP-3`) stay `numeric(p+s, s)`; COMP / COMP-4 / COMP-5 / BINARY stay `smallint` / `integer` / `bigint`; COMP-1 / COMP-2 unchanged.
+- Upgrade note: tables created under 5.8.2 with `numeric(n,0)` columns of this kind must be dropped and recreated (Step 04 + Step 05).
+- Tests: type mapping (COMP-3 / DISPLAY integer, `S9(07) COMP-3`, decimals and COMP unchanged), copybook parser expectations.
+
+---
+
 ## [5.8.2] - 2026-12-02
 
 ### Changed - VSAM types simplified: no date conversion, text for X(n) and unsigned 9(n), exact widening

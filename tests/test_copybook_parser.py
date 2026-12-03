@@ -34,7 +34,7 @@ def test_pseudo_text_names_comp3_and_digit_leading_fields():
     assert by["USA090-KORG"]["usage"] == "COMP-3"
     assert by["USA090-06BALCUR"]["sql_type"] == "numeric(15,2)"
     assert by["USA090-06DIVENP"]["sql_type"] == "numeric(13,5)"
-    assert by["USA090-KAACCOUNT"]["sql_type"] == "numeric(18,0)"        # packed decimal: never an integer type
+    assert by["USA090-KAACCOUNT"]["sql_type"] == "varchar(18)"        # packed integer: kept as text
     assert ":" not in "".join(by)
 
 
@@ -88,7 +88,7 @@ def test_unwrap_pseudo_text():
 @pytest.mark.parametrize("pic,usage,expected", [
     ("X(10)", "", "varchar(10)"), ("A(3)", "", "varchar(3)"),
     ("S9(7)V99", "COMP-3", "numeric(9,2)"), ("S9(7)V99", "PACKED-DECIMAL", "numeric(9,2)"),
-    ("9(4)", "", "varchar(4)"), ("S9(4)", "", "numeric(4,0)"), ("S9(5)V9(2)", "", "numeric(7,2)"),                   # zoned decimal (display)
+    ("9(4)", "", "varchar(4)"), ("S9(4)", "", "varchar(4)"), ("S9(7)", "COMP-3", "varchar(7)"), ("S9(5)V9(2)", "", "numeric(7,2)"),                   # zoned decimal (display)
     ("S9(4)", "COMP", "smallint"), ("S9(1)", "COMP-4", "smallint"), ("S9(5)", "BINARY", "integer"), ("S9(9)", "COMP", "integer"),
     ("9(9)", "COMP", "bigint"),                                                           # unsigned 9 digits can exceed 2,147,483,647
     ("S9(10)", "COMP", "bigint"), ("S9(18)", "COMP-5", "bigint"), ("S9(19)", "COMP", "numeric(19,0)"),
