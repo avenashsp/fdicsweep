@@ -34,10 +34,12 @@ SELECT '@@REJ_ROW@@' || json_build_object('f', f, 'dest', dest, 'row_no', row_no
 DO $$ DECLARE r record; msg text; BEGIN FOR r IN SELECT v.i, v.name, c.n FROM (VALUES (1, 'f1.csv')) AS v(i, name) JOIN _c c ON c.k = 'rejected|' || v.i LOOP IF r.n >= 5 THEN SELECT string_agg('record ' || row_no || ' ' || reason || ' ' || coalesce(detail, ''), '; ') INTO msg FROM (SELECT * FROM _rej WHERE f = r.i AND reason <> 'DUP_IN_FILE' ORDER BY row_no LIMIT 5) z; RAISE EXCEPTION 'Too many rejected rows in %: % (limit 5). First: %', r.name, r.n, msg; END IF; END LOOP; END $$;
 SET LOCAL enable_hashjoin = off;
 SET LOCAL enable_mergejoin = off;
+SET LOCAL enable_seqscan = off;
 DO $$ BEGIN PERFORM set_config('sweep.saved_temp_file_limit', current_setting('temp_file_limit'), true); PERFORM set_config('temp_file_limit', '104857600', true); EXCEPTION WHEN OTHERS THEN NULL; END $$;
 CREATE TEMP TABLE _ex1 ON COMMIT DROP AS SELECT s."id" FROM _s1 s WHERE s._dest = 'bcs' AND EXISTS (SELECT 1 FROM "bcs"."t" t WHERE t."id" = s."id");
 SET LOCAL enable_hashjoin TO DEFAULT;
 SET LOCAL enable_mergejoin TO DEFAULT;
+SET LOCAL enable_seqscan TO DEFAULT;
 DO $$ BEGIN PERFORM set_config('temp_file_limit', coalesce(nullif(current_setting('sweep.saved_temp_file_limit', true), ''), '-1'), true); EXCEPTION WHEN OTHERS THEN NULL; END $$;
 WITH ins AS (INSERT INTO "bcs"."t" AS t ("id", "v") SELECT "id", "v" FROM _s1 AS s WHERE s._dest = 'bcs' ON CONFLICT ("id") DO UPDATE SET "v" = EXCLUDED."v" WHERE (t."v") IS DISTINCT FROM (EXCLUDED."v") RETURNING "id"), x AS (SELECT count(*) AS tot, count(e."id") AS upd FROM ins i LEFT JOIN _ex1 e ON i."id" = e."id") INSERT INTO _c SELECT 'inserted|1|bcs', tot - upd FROM x UNION ALL SELECT 'updated|1|bcs', upd FROM x;
 DROP TABLE _ex1;

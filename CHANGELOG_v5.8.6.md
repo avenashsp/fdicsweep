@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.8.6] - 2026-12-04
+
+Load diagnostics and a safer key probe, after two big loads of a 759-partition table stalled for 10-16 hours inside the alternate-key probe (`ALT_KEY_CONFLICT`) while the sessions were busy on the CPU with no wait event.
+
+### Changed - key probes never scan sequentially
+- `probe_guard_begin` / `probe_guard_end` (primary-key `_existing`, foreign-key and alternate-key probes; Oracle and VSAM) now also switch `enable_seqscan` off (transaction-local) next to hash / merge joins. A partition that looks empty or small to the planner, or has no statistics, can no longer be read in full for every staged row. The staged table itself is still read normally (it has no index).
+
+### Added - step timing, plan log and stall watch (chunked Oracle loads)
+- Every step of every chunk is logged with its duration: `chunk 7: read, validated and staged (+141.0 s)`, `... duplicates inside the file`, `... foreign key probes`, `... alternate key probe <key>`, `... upsert`. The messages are `RAISE NOTICE '@@SWEEP@@ ...'` lines of the load script, delivered to the log the moment psql prints them (stderr is read line by line; the tagged lines are removed from the error text).
+- Before each alternate-key probe the load runs `EXPLAIN (COSTS OFF)` **inside its own transaction** and logs a summary: `plan of alternate key <name> (chunk N): join=Nested Loop, index scans=759, bitmap scans=0, seq scans=1` - the plan that is really used, which no other session can see.
+- **Stall watch (all loads, Oracle and VSAM):** when nothing has been fed, printed or finished for `SWEEP_STALL_WARN_MIN` minutes (default **20**, `0` = off) a warning lists every active SWEEP session with its wait event (or "running on the CPU"), transaction / statement age, blocking pid and the start of the running statement; it repeats every N minutes.
+- The single-pass SQL of non-chunked loads is unchanged apart from the probe guard line above (golden files regenerated: only the two `enable_seqscan` lines differ).
+- Tests: guard SQL, timing / plan SQL only with `diag`, notices delivered while psql runs and kept out of stderr, stall callback (stream and single script, none for a quick load), `log_stall` content, defaults of `SWEEP_STALL_WARN_MIN`, a real chunked load logging steps and plan, and a partitioned target with an alternate key (conflict found, probed through the partition indexes).
+
+---
+
 ## [5.8.5] - 2026-12-03
 
 ### Added - automatic file retry (Oracle and VSAM Step 06)

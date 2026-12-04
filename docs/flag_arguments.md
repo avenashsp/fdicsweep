@@ -1,4 +1,4 @@
-# SWEEP Migration Framework - Complete CLI Flags Reference (v5.8.5)
+# SWEEP Migration Framework - Complete CLI Flags Reference (v5.8.6)
 
 Complete flags reference for all CLI commands and python scripts in the **SWEEP Unified Data Migration Framework** across both **Oracle** and **VSAM** tracks.
 
@@ -378,6 +378,7 @@ All parameters can be pre-configured via `sweep.env` located in the root reposit
 | `SWEEP_STAGING` | Default for `--staging`: `auto`, `cluster` or `temp` | `auto` |
 | `SWEEP_STAGING_MIN_MB` | Default for `--staging-min-mb` (compressed MB) | `256` |
 | `SWEEP_ALT_KEY_TEMP_LIMIT_GB` | Oracle Step 06: cap (GB) on temporary files while the FK / key / alternate-key probes run (`0` = no cap); a missing privilege is ignored - set `temp_file_limit` in the parameter group then | `100` |
+| `SWEEP_STALL_WARN_MIN` | Minutes without progress (no data fed, no step finished) of a file load before SWEEP logs a warning with the live state of its database sessions (wait event, ages, blocking pid, running statement); repeated every N minutes; `0` = off | `20` |
 | `SWEEP_FILE_RETRIES` | Extra attempts of a **file load** that fails on a transient network / server error (S3 stream reset, lost or terminated connection, gzip cut short). The file is one transaction, so it is reloaded from the start; `0` = never retry. Data errors (rejects over the limit, count mismatch, constraint errors) and timeouts are never retried | `2` |
 | `SWEEP_FILE_RETRY_WAIT` | Seconds before a file retry (multiplied by the attempt number: 30 s, then 60 s) | `30` |
 | `SWEEP_CONNECT_RETRIES` | Retries (exponential backoff) for connection-establishment failures only; statements that actually ran are never retried | `3` |

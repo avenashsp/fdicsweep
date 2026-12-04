@@ -30,12 +30,13 @@ ALT_KEY_TEMP_LIMIT_GB = int(os.getenv("SWEEP_ALT_KEY_TEMP_LIMIT_GB", "100") or 0
 
 def probe_guard_begin(temp_limit_gb=None):
     """
-    SQL that makes the probes that follow use the target's index: hash / merge joins off (transaction-local) and a cap on
+    SQL that makes the probes that follow use the target's index: hash / merge joins and sequential scans off (transaction-local; a
+    partition that looks empty or small to the planner must not be scanned in full for every staged row) and a cap on
     temporary files. The cap needs a privilege some managed-service accounts lack: failures are swallowed (the DO block's
     subtransaction keeps the load's transaction alive); the cap can then be set in the parameter group instead.
     """
     gb = ALT_KEY_TEMP_LIMIT_GB if temp_limit_gb is None else int(temp_limit_gb)
-    sql = "SET LOCAL enable_hashjoin = off;\nSET LOCAL enable_mergejoin = off;\n"
+    sql = "SET LOCAL enable_hashjoin = off;\nSET LOCAL enable_mergejoin = off;\nSET LOCAL enable_seqscan = off;\n"
     if gb > 0:
         sql += ("DO $$ BEGIN PERFORM set_config('sweep.saved_temp_file_limit', current_setting('temp_file_limit'), true); "
                 f"PERFORM set_config('temp_file_limit', '{gb * 1024 * 1024}', true); EXCEPTION WHEN OTHERS THEN NULL; END $$;\n")
@@ -45,7 +46,7 @@ def probe_guard_begin(temp_limit_gb=None):
 def probe_guard_end(temp_limit_gb=None):
     """Restores the planner settings and the temp-file cap that probe_guard_begin changed (to the value that was in force)."""
     gb = ALT_KEY_TEMP_LIMIT_GB if temp_limit_gb is None else int(temp_limit_gb)
-    sql = "SET LOCAL enable_hashjoin TO DEFAULT;\nSET LOCAL enable_mergejoin TO DEFAULT;\n"
+    sql = "SET LOCAL enable_hashjoin TO DEFAULT;\nSET LOCAL enable_mergejoin TO DEFAULT;\nSET LOCAL enable_seqscan TO DEFAULT;\n"
     if gb > 0:
         sql += ("DO $$ BEGIN PERFORM set_config('temp_file_limit', coalesce(nullif(current_setting('sweep.saved_temp_file_limit', true), ''), '-1'), true); "
                 "EXCEPTION WHEN OTHERS THEN NULL; END $$;\n")

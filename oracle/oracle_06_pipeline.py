@@ -103,14 +103,43 @@ def build_fast_script(schema, table, header_cols, stream_cmd, meta, trigger_mode
         + on + log_sql + "\nCOMMIT;\n")
 
 
-def staged_prologue(schema, table, header_cols, meta, trigger_mode, names=None):
+# Progress messages of a chunked load: each `RAISE NOTICE '@@SWEEP@@ ...'` reaches the loader's log the moment it is raised
+# (sweep_common.run_psql_script_stream), so a slow step shows which one it is and how long every step took.
+MARK_SQL = (
+    "CREATE FUNCTION pg_temp.sw_mark(label text) RETURNS void LANGUAGE plpgsql AS $f$ DECLARE t0 timestamptz := "
+    "nullif(current_setting('sweep.mark', true), '')::timestamptz; BEGIN RAISE NOTICE '@@SWEEP@@ % (+% s)', label, "
+    "round(extract(epoch FROM clock_timestamp() - coalesce(t0, clock_timestamp()))::numeric, 1); "
+    "PERFORM set_config('sweep.mark', clock_timestamp()::text, true); END $f$;\n"
+    "DO $$ BEGIN PERFORM set_config('sweep.mark', clock_timestamp()::text, true); END $$;\n")
+
+
+def mark_sql(label):
+    return f"DO $$ BEGIN PERFORM pg_temp.sw_mark({lit(label)}); END $$;\n"
+
+
+def plan_notice_sql(label, select_sql):
+    """A NOTICE with the plan summary (join method, index / seq scans) that the planner picks for `select_sql` in THIS transaction."""
+    return ("DO $$ DECLARE l text; j text := ''; ix int := 0; sq int := 0; bm int := 0; sqn text := ''; BEGIN "
+            f"FOR l IN EXECUTE 'EXPLAIN (COSTS OFF) ' || {lit(select_sql)} LOOP "
+            "IF j = '' AND l ~ '(Nested Loop|Hash Join|Merge Join)' THEN j := btrim(substring(l from '(Nested Loop|Hash Join|Merge Join)')); END IF; "
+            "IF l ~ 'Seq Scan' THEN sq := sq + 1; IF sq <= 3 THEN sqn := sqn || ' ' || coalesce(substring(l from 'on ([^ ]+)'), '?'); END IF; "
+            "ELSIF l ~ 'Index (Only )?Scan' THEN ix := ix + 1; "
+            "ELSIF l ~ 'Bitmap Heap Scan' THEN bm := bm + 1; END IF; "
+            "END LOOP; "
+            f"RAISE NOTICE '@@SWEEP@@ plan of %: join=%, index scans=%, bitmap scans=%, seq scans=% %', {lit(label)}, coalesce(nullif(j, ''), '?'), ix, bm, sq, "
+            "CASE WHEN sq > 0 THEN ' (' || btrim(sqn) || CASE WHEN sq > 3 THEN ' ...' ELSE '' END || ')' ELSE '' END; "
+            "END $$;\n")
+
+
+def staged_prologue(schema, table, header_cols, meta, trigger_mode, names=None, diag=False):
     """BEGIN, triggers off, the raw staging table (TEMP or UNLOGGED in sweep_stage - see StageNames) and the small temp
-    tables (counters, rejects)."""
+    tables (counters, rejects). `diag` adds the step-timing helper (chunked loads: see staged_chunk)."""
     N = names or StageNames("temp")
     off, _ = _trigger_off_on(schema, table, meta, trigger_mode)
     raw_defs = ", ".join(f"{q(c)} text" for c in header_cols)
     head, tail = N.create()
     return ("\\set ON_ERROR_STOP on\n\\pset tuples_only on\n\\pset format unaligned\nBEGIN;\n" + off +
+            (MARK_SQL if diag else "") +
             f"{head} {N.raw} (_row_no bigint GENERATED ALWAYS AS IDENTITY, {raw_defs}){tail};\n"
             "CREATE TEMP TABLE _c (k text PRIMARY KEY, n bigint NOT NULL DEFAULT 0) ON COMMIT DROP;\n"
             "CREATE TEMP TABLE _rej (row_no bigint, reason text, detail text, row_data jsonb) ON COMMIT DROP;\n")
@@ -127,12 +156,13 @@ def copy_from_stdin(header_cols, names=None):
     return f"\\copy {(names or StageNames('temp')).raw} ({col_list}) FROM STDIN WITH (FORMAT csv, HEADER false, ENCODING 'UTF8');\n"
 
 
-def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, names=None):
+def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, names=None, diag=False):
     """
     Everything that happens to the rows currently in _raw (the whole file, or one chunk of it): validation, typed
     staging, key / FK / alternate-key handling, upsert. Counters are written with the chunk number as suffix
     (`raw|3`, `inserted|3`, ...) and summed at the end; the raw / staged tables are emptied / dropped between chunks (memory and
     sort work stay chunk-sized; the DISK space of dropped or truncated tables is only returned at COMMIT).
+    `diag` (chunked loads) adds progress NOTICEs: the time of every step and the plan of the alternate-key probe.
     """
     N = names or StageNames("temp")
     raw, stg = N.raw, N.stg
@@ -141,6 +171,10 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
     sfx = f"|{ci}"
     s = []
     add = s.append
+
+    def mark(label):
+        if diag:
+            add(mark_sql(f"chunk {ci}: {label}"))
     add(f"INSERT INTO _c SELECT 'raw{sfx}', count(*) FROM {raw};\n"
         f"INSERT INTO _c SELECT 'lo{sfx}', coalesce(min(_row_no), 0) FROM {raw};\n")
 
@@ -165,6 +199,7 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
     if plan["fks"] or plan["arbiter"] or plan["alt_keys"]:
         # statistics for the staged table, once per chunk, before the first statement that probes the target / a parent
         add(f"ANALYZE {stg};\n")
+    mark("read, validated and staged")
     # 3. NOT NULL + CHECK in one pass
     tests = [f"CASE WHEN {q(c)} IS NULL THEN {lit('NOT_NULL:' + c)} END" for c in plan["not_null"]]
     tests += [f"CASE WHEN (({ck['expr']})) IS FALSE THEN {lit('CHECK:' + ck['name'])} END" for ck in plan["checks"]]
@@ -192,6 +227,8 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
     for ix, sql in fk_sql:
         if not ix:
             add(sql)
+    if fk_sql:
+        mark("foreign key probes")
 
     # drop everything rejected so far from the staging table
     add(f"DELETE FROM {stg} s WHERE EXISTS (SELECT 1 FROM _rej r WHERE r.row_no = s._row_no);\n")
@@ -205,6 +242,8 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
             "WHERE s._row_no = l._row_no RETURNING s._row_no, to_jsonb(s) - '_row_no' AS js) "
             f"INSERT INTO _rej SELECT _row_no, 'DUP_IN_FILE', {lit('key ' + key['name'] + ' (' + ','.join(key['cols']) + ')')}, js FROM d;\n")
 
+    mark("duplicates inside the file")
+
     # 6. alternate keys already used by a DIFFERENT row of the table
     if plan["alt_keys"] and plan["arbiter"]:
         a_cols = plan["arbiter"]["cols"]
@@ -213,9 +252,12 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
             join = " AND ".join(f"t.{q(c)} = s.{q(c)}" for c in key["cols"])
             diff = (f"({', '.join('t.' + q(c) for c in a_cols)}) IS DISTINCT FROM "
                     f"({', '.join('s.' + q(c) for c in a_cols)})")
+            if diag:
+                add(plan_notice_sql(f"alternate key {key['name']} (chunk {ci})", f"SELECT 1 FROM {stg} s JOIN {tgt} t ON {join} WHERE {diff}"))
             add("INSERT INTO _rej SELECT s._row_no, 'ALT_KEY_CONFLICT', "
                 f"{lit('key ' + key['name'] + ' (' + ','.join(key['cols']) + ') is used by another row')}, to_jsonb(s) - '_row_no' "
                 f"FROM {stg} s JOIN {tgt} t ON {join} WHERE {diff};\n")
+            mark(f"alternate key probe {key['name']}")
         add(probe_guard_end())
         add(f"DELETE FROM {stg} s WHERE EXISTS (SELECT 1 FROM _rej r WHERE r.row_no = s._row_no);\n")
 
@@ -246,6 +288,7 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
                                   sfx=sfx, existing=N.existing, names=N):
         add(stmt)
     add(f"DROP TABLE {stg};\n")
+    mark("upsert")
     return "".join(s)
 
 
