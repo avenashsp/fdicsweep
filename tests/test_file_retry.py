@@ -114,7 +114,7 @@ def test_chunked_load_survives_one_broken_stream_and_loads_every_row_once(pg_db,
     o6.META_CACHE.clear()
     job = {"uri": str(p), "target_schema": "rt1", "target_table": "t", "size_bytes": p.stat().st_size, "size_mb": 0.01,
            "filename": p.name, "file_format": "gzip"}
-    out = o6.load_single_file(job, worker_id=1, chunk_rows=50, chunk_min_mb=0)
+    out = o6.load_single_file(job, worker_id=1, chunk_rows=50, chunk_min_mb=0, delta_rows=0)
     assert flag.exists()                                                           # the first attempt really failed
     assert (out.status, out.inserted, out.read) == ("SUCCESS", 200, 200), out.error
     assert c.run_psql("SELECT count(*) FROM rt1.t", tuples_only=True) == "200"
@@ -150,6 +150,6 @@ def test_a_permanently_broken_stream_fails_after_the_retries_and_commits_nothing
     o6.META_CACHE.clear()
     job = {"uri": str(p), "target_schema": "rt3", "target_table": "t", "size_bytes": p.stat().st_size, "size_mb": 0.01,
            "filename": p.name, "file_format": "gzip"}
-    out = o6.load_single_file(job, worker_id=1, chunk_rows=1, chunk_min_mb=0)
+    out = o6.load_single_file(job, worker_id=1, chunk_rows=1, chunk_min_mb=0, delta_rows=0)
     assert out.status == "FAILED" and "Connection reset" in out.error
     assert c.run_psql("SELECT count(*) FROM rt3.t", tuples_only=True) == "0"

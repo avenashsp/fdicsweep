@@ -302,6 +302,7 @@ def test_a_partitioned_parent_with_an_index_on_a_partition_is_not_bare(gz_file, 
 
 # ---------------------------------------------------------------- chunked staged load (5.4.1)
 def _chunked(gz_file, name, text, schema, table, rows=3, **kw):
+    kw.setdefault("delta_rows", 0)            # these tests are about the one-transaction chunked path (delta batches: test_delta_load.py)
     return _load(gz_file, name, text, schema, table, chunk_rows=rows, chunk_min_mb=0, **kw)
 
 
@@ -359,7 +360,7 @@ def test_chunked_load_of_a_truncated_stream_commits_nothing(pg_db, tmp_path):
     good = gzip.compress(("a,b\n" + "".join(f"{i},{i}\n" for i in range(20000))).encode())
     bad = tmp_path / "bad.csv.gz"
     bad.write_bytes(good[: len(good) // 2])
-    o = o6.load_single_file(_job(bad, "pn", "t"), worker_id=1, chunk_rows=1000, chunk_min_mb=0)
+    o = o6.load_single_file(_job(bad, "pn", "t"), worker_id=1, chunk_rows=1000, chunk_min_mb=0, delta_rows=0)
     assert o.status == "FAILED"
     assert _q("SELECT count(*) FROM pn.t") == "0" and _q(f"SELECT count(*) FROM {c.LOAD_LOG_TABLE}") == "0"
 
@@ -464,7 +465,7 @@ def test_cluster_staging_gives_the_same_result_as_temp_and_leaves_nothing_behind
     for mode in ("temp", "cluster"):
         _t("pu", f"t_{mode}_{int(chunked)}", "id int primary key, v text, n int")
         o = _load(gz_file, f"{mode}.csv.gz", body, "pu", f"t_{mode}_{int(chunked)}", staging=mode, staging_min_mb=256,
-                  **({"chunk_rows": 3, "chunk_min_mb": 0} if chunked else {}))
+                  **({"chunk_rows": 3, "chunk_min_mb": 0, "delta_rows": 0} if chunked else {}))
         assert o.status == "SUCCESS", o.error
         results[mode] = (o.inserted, o.updated, o.unchanged, o.rejected, o.duplicates, o.read,
                          _q(f"SELECT string_agg(id || v, ',' ORDER BY id) FROM pu.t_{mode}_{int(chunked)}"), o.staging)
@@ -480,7 +481,7 @@ def test_a_failing_cluster_staged_file_leaves_no_staging_table(gz_file, chunked)
     _t("pv", "t", "id int primary key, v text not null")
     body = "id,v\n" + "".join(f"{i},\n" for i in range(1, 7)) + "100,ok\n"
     o = _load(gz_file, "a.csv.gz", body, "pv", "t", staging="cluster", max_rejects=4,
-              **({"chunk_rows": 2, "chunk_min_mb": 0} if chunked else {}))
+              **({"chunk_rows": 2, "chunk_min_mb": 0, "delta_rows": 0} if chunked else {}))
     assert o.status == "FAILED" and "Too many rejected rows" in o.error
     assert _no_stage_tables() == "0" and _q("SELECT count(*) FROM pv.t") == "0"
 
@@ -530,7 +531,7 @@ def test_the_loader_logs_the_guarded_probes_once_per_file(gz_file, caplog):
                "CREATE TABLE py.parent (id int PRIMARY KEY); INSERT INTO py.parent VALUES (1); "
                "CREATE TABLE py.child (id int PRIMARY KEY, code text UNIQUE, pid int REFERENCES py.parent(id))")
     with caplog.at_level("INFO"):
-        o = _load(gz_file, "a.csv.gz", "id,code,pid\n1,a,1\n2,b,1\n3,c,9\n", "py", "child", chunk_rows=2, chunk_min_mb=0)
+        o = _load(gz_file, "a.csv.gz", "id,code,pid\n1,a,1\n2,b,1\n3,c,9\n", "py", "child", chunk_rows=2, chunk_min_mb=0, delta_rows=0)
     assert (o.status, o.inserted, o.rejected) == ("SUCCESS", 2, 1), o.error
     lines = [r.message for r in caplog.records if "index-probe guard:" in r.message]
     assert len(lines) == 1 and "FK child_pid_fkey (parent indexed)" in lines[0] and "alt key child_code_key" in lines[0] and "primary key" in lines[0]

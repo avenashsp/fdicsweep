@@ -104,7 +104,7 @@ def test_chunked_load_logs_step_timings_and_the_alt_key_plan(pg_db, gz_file, mon
     o6.META_CACHE.clear()
     job = {"uri": str(p), "target_schema": "dg", "target_table": "t", "size_bytes": p.stat().st_size, "size_mb": 0.01,
            "filename": p.name, "file_format": "gzip"}
-    out = o6.load_single_file(job, worker_id=1, chunk_rows=40, chunk_min_mb=0)
+    out = o6.load_single_file(job, worker_id=1, chunk_rows=40, chunk_min_mb=0, delta_rows=0)
     assert (out.status, out.inserted) == ("SUCCESS", 100), out.error
     text = "\n".join(lines)
     for step in ("chunk 1: read, validated and staged", "chunk 3: upsert", "chunk 2: alternate key probe"):
@@ -126,7 +126,7 @@ def test_partitioned_target_with_alternate_key_loads_through_the_index_and_still
     o6.META_CACHE.clear()
     job = {"uri": str(p), "target_schema": "dg", "target_table": "pt", "size_bytes": p.stat().st_size, "size_mb": 0.01,
            "filename": p.name, "file_format": "gzip"}
-    out = o6.load_single_file(job, worker_id=1, chunk_rows=25, chunk_min_mb=0)
+    out = o6.load_single_file(job, worker_id=1, chunk_rows=25, chunk_min_mb=0, delta_rows=0)
     assert out.status == "SUCCESS", out.error
     assert (out.inserted, out.rejected) == (60, 1)
     assert c.run_psql("SELECT reason FROM sweep_ctl.load_rejects WHERE target_table = 'pt'", tuples_only=True) == "ALT_KEY_CONFLICT"

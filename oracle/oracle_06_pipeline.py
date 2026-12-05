@@ -35,7 +35,8 @@ from sweep_s3meta import meta_sql_values
 __all__ = [
     "MAX_DUP_ROWS_PRINTED", "MAX_REJECT_ROWS_PRINTED", "REJECT_TABLE", "REJECT_TABLE_DDL", "TEXT_TYPES", "_cmp",
     "StageNames", "probe_guard_begin", "probe_guard_end", "probe_notes", "ensure_reject_table", "load_table_meta", "parse_output", "persist_failed_file_rejects", "probe_trigger_mode", "upsert_statements",
-    "build_fast_script", "build_staged_script", "fast_bulk_blockers", "has_constraints", "staged_prologue", "staged_chunk",
+    "build_fast_script", "build_staged_script", "fast_bulk_blockers", "has_constraints", "staged_prologue", "staged_chunk", "staged_validate",
+    "counts_echo", "rejects_echo", "max_rejects_sql", "mark_sql", "plan_notice_sql", "MARK_SQL",
     "staged_epilogue", "copy_from_stdin", "load_log_insert", "load_table_meta", "plan_load",
 ]
 
@@ -156,25 +157,22 @@ def copy_from_stdin(header_cols, names=None):
     return f"\\copy {(names or StageNames('temp')).raw} ({col_list}) FROM STDIN WITH (FORMAT csv, HEADER false, ENCODING 'UTF8');\n"
 
 
-def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, names=None, diag=False):
+def staged_validate(schema, table, header_cols, meta, plan, ci=1, names=None, diag=False, label="chunk"):
     """
-    Everything that happens to the rows currently in _raw (the whole file, or one chunk of it): validation, typed
-    staging, key / FK / alternate-key handling, upsert. Counters are written with the chunk number as suffix
-    (`raw|3`, `inserted|3`, ...) and summed at the end; the raw / staged tables are emptied / dropped between chunks (memory and
-    sort work stay chunk-sized; the DISK space of dropped or truncated tables is only returned at COMMIT).
-    `diag` (chunked loads) adds progress NOTICEs: the time of every step and the plan of the alternate-key probe.
+    First half of staged_chunk, shared with the delta (batched) load: the rows currently in _raw are checked for malformed values,
+    copied into the typed staging table (_stg) and checked for NOT NULL / CHECK / foreign keys; every rejected row is removed from
+    _stg. Counters `raw|ci` and `lo|ci` are written first. `label` names the step in the progress notices ("chunk 3: ...").
     """
     N = names or StageNames("temp")
     raw, stg = N.raw, N.stg
-    tgt = f"{q(schema)}.{q(table)}"
     cols = meta["columns"]
     sfx = f"|{ci}"
     s = []
     add = s.append
 
-    def mark(label):
+    def mark(text):
         if diag:
-            add(mark_sql(f"chunk {ci}: {label}"))
+            add(mark_sql(f"{label} {ci}: {text}"))
     add(f"INSERT INTO _c SELECT 'raw{sfx}', count(*) FROM {raw};\n"
         f"INSERT INTO _c SELECT 'lo{sfx}', coalesce(min(_row_no), 0) FROM {raw};\n")
 
@@ -232,6 +230,29 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
 
     # drop everything rejected so far from the staging table
     add(f"DELETE FROM {stg} s WHERE EXISTS (SELECT 1 FROM _rej r WHERE r.row_no = s._row_no);\n")
+    return "".join(s)
+
+
+def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, names=None, diag=False):
+    """
+    Everything that happens to the rows currently in _raw (the whole file, or one chunk of it): validation, typed
+    staging, key / FK / alternate-key handling, upsert. Counters are written with the chunk number as suffix
+    (`raw|3`, `inserted|3`, ...) and summed at the end; the raw / staged tables are emptied / dropped between chunks (memory and
+    sort work stay chunk-sized; the DISK space of dropped or truncated tables is only returned at COMMIT).
+    `diag` (chunked loads) adds progress NOTICEs: the time of every step and the plan of the alternate-key probe.
+    """
+    N = names or StageNames("temp")
+    stg = N.stg
+    tgt = f"{q(schema)}.{q(table)}"
+    cols = meta["columns"]
+    sfx = f"|{ci}"
+    s = []
+    add = s.append
+
+    def mark(label):
+        if diag:
+            add(mark_sql(f"chunk {ci}: {label}"))
+    add(staged_validate(schema, table, header_cols, meta, plan, ci, names, diag))
 
     # 5. duplicates inside the file: primary key first, then every alternate unique key (last row wins)
     for key in ([plan["arbiter"]] if plan["arbiter"] else []) + plan["alt_keys"]:
@@ -267,21 +288,8 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
         f"INSERT INTO _c SELECT 'dup{sfx}', count(DISTINCT row_no) FROM _rej WHERE reason = 'DUP_IN_FILE' "
         f"AND row_no >= (SELECT n FROM _c WHERE k = 'lo{sfx}');\n"
         f"INSERT INTO _c SELECT 'staged{sfx}', count(*) FROM {stg};\n")
-    add(COUNTS_ECHO +
-        "SELECT '@@REJ_BEGIN@@';\n"
-        "SELECT '@@REJ_SUMMARY@@' || json_build_object('reason', reason, 'detail', detail, 'n', n) "
-        "FROM (SELECT reason, detail, count(*) AS n FROM _rej GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 200) g;\n"
-        "SELECT '@@REJ_ROW@@' || json_build_object('row_no', row_no, 'reason', reason, 'detail', detail, 'row', row_data) "
-        f"FROM (SELECT * FROM _rej WHERE reason <> 'DUP_IN_FILE' ORDER BY row_no LIMIT {MAX_REJECT_ROWS_PRINTED}) a;\n"
-        "SELECT '@@REJ_ROW@@' || json_build_object('row_no', row_no, 'reason', reason, 'detail', detail, 'row', row_data) "
-        f"FROM (SELECT * FROM _rej WHERE reason = 'DUP_IN_FILE' ORDER BY row_no LIMIT {MAX_DUP_ROWS_PRINTED}) a;\n")
-    if max_rejects and max_rejects > 0:
-        add("DO $$ DECLARE n bigint; msg text; BEGIN "
-            "SELECT coalesce(sum(c.n), 0) INTO n FROM _c c WHERE split_part(c.k, '|', 1) = 'rejected'; "
-            f"IF n >= {int(max_rejects)} THEN "
-            "SELECT string_agg('record ' || row_no || ' ' || reason || ' ' || coalesce(detail, ''), '; ') INTO msg "
-            "FROM (SELECT * FROM _rej WHERE reason <> 'DUP_IN_FILE' ORDER BY row_no LIMIT 5) f; "
-            f"RAISE EXCEPTION 'Too many rejected rows: % (limit {int(max_rejects)}). First: %', n, msg; END IF; END $$;\n")
+    add(counts_echo() + rejects_echo())
+    add(max_rejects_sql(max_rejects))
 
     # 8. apply: INSERT ... ON CONFLICT on the arbiter key, updating only rows that differ
     for stmt in upsert_statements(tgt, header_cols, cols, plan["arbiter"], plan["present"], plan["identity"], stg=stg,
@@ -292,8 +300,36 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
     return "".join(s)
 
 
-COUNTS_ECHO = ("SELECT '@@COUNTS@@' || json_object_agg(kk, nn) FROM (SELECT split_part(k, '|', 1) AS kk, sum(n) AS nn "
-               "FROM _c WHERE split_part(k, '|', 1) <> 'lo' GROUP BY 1) x;\n")
+def counts_echo(counters="_c"):
+    """The @@COUNTS@@ line: every counter summed by name (the chunk suffix after `|` is dropped)."""
+    return ("SELECT '@@COUNTS@@' || json_object_agg(kk, nn) FROM (SELECT split_part(k, '|', 1) AS kk, sum(n) AS nn "
+            f"FROM {counters} WHERE split_part(k, '|', 1) <> 'lo' GROUP BY 1) x;\n")
+
+
+def rejects_echo(rej="_rej"):
+    """Reject summary and a sample of the rejected / duplicate rows, echoed to the client."""
+    return ("SELECT '@@REJ_BEGIN@@';\n"
+            "SELECT '@@REJ_SUMMARY@@' || json_build_object('reason', reason, 'detail', detail, 'n', n) "
+            f"FROM (SELECT reason, detail, count(*) AS n FROM {rej} GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 200) g;\n"
+            "SELECT '@@REJ_ROW@@' || json_build_object('row_no', row_no, 'reason', reason, 'detail', detail, 'row', row_data) "
+            f"FROM (SELECT * FROM {rej} WHERE reason <> 'DUP_IN_FILE' ORDER BY row_no LIMIT {MAX_REJECT_ROWS_PRINTED}) a;\n"
+            "SELECT '@@REJ_ROW@@' || json_build_object('row_no', row_no, 'reason', reason, 'detail', detail, 'row', row_data) "
+            f"FROM (SELECT * FROM {rej} WHERE reason = 'DUP_IN_FILE' ORDER BY row_no LIMIT {MAX_DUP_ROWS_PRINTED}) a;\n")
+
+
+def max_rejects_sql(max_rejects, counters="_c", rej="_rej"):
+    """Fails the transaction when the rejected rows reach `max_rejects` (0 / None = never)."""
+    if not (max_rejects and max_rejects > 0):
+        return ""
+    return ("DO $$ DECLARE n bigint; msg text; BEGIN "
+            f"SELECT coalesce(sum(c.n), 0) INTO n FROM {counters} c WHERE split_part(c.k, '|', 1) = 'rejected'; "
+            f"IF n >= {int(max_rejects)} THEN "
+            "SELECT string_agg('record ' || row_no || ' ' || reason || ' ' || coalesce(detail, ''), '; ') INTO msg "
+            f"FROM (SELECT * FROM {rej} WHERE reason <> 'DUP_IN_FILE' ORDER BY row_no LIMIT 5) f; "
+            f"RAISE EXCEPTION 'Too many rejected rows: % (limit {int(max_rejects)}). First: %', n, msg; END IF; END $$;\n")
+
+
+COUNTS_ECHO = counts_echo()
 
 
 def staged_epilogue(schema, table, meta, trigger_mode, uri, log_sql, names=None):

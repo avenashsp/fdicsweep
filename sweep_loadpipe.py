@@ -120,6 +120,12 @@ class StageNames:
     raw = property(lambda self: self._n("_raw"))
     stg = property(lambda self: self._n("_stg"))
     existing = property(lambda self: self._n("_existing"))
+    # delta (batched) loads only - committed tables that live across the batch transactions (cluster mode)
+    all = property(lambda self: self._n("_all"))            # every valid row of the file, typed, with its record number
+    cnt = property(lambda self: self._n("_cnt"))            # counters written by the committed phases / batches
+    rejp = property(lambda self: self._n("_rejp"))          # rejected rows of the committed phases / batches
+    fin = property(lambda self: self._n("_fin"))            # last version of every key (alternate-key pre-pass)
+    akd = property(lambda self: self._n("_akd"))            # rows that lose an alternate-key duplicate (pre-pass result)
 
     def raw_i(self, i):
         return self._n(f"_raw{i}")
@@ -129,6 +135,9 @@ class StageNames:
 
     def existing_i(self, i):
         return self._n(f"_ex{i}")
+
+    def delta_names(self):
+        return (self.raw, self.stg, self.existing, self.all, self.cnt, self.rejp, self.fin, self.akd)
 
     def create(self):
         """(head, tail): `{head} <name> (...){tail}` / `{head} <name>{tail} AS SELECT ...`."""

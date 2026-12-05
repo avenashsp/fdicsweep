@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.8.8] - 2026-12-05
+
+### Added - delta mode: big keyed files load in committed batches (Oracle Step 06)
+A big file that repeats keys (a delta: several versions of the same row, the **last line wins**) used to be one transaction that staged, probed and sorted tens of millions of rows at once and piled up dead row versions that every probe had to walk. There is no new flag: a file that takes the chunked staged path (compressed size >= `--chunk-min-mb`, default 256 MB, `--chunk-rows` > 0) **and** has a primary / unique key to upsert on is now loaded in four phases. `--fast-bulk` (fresh loads into bare tables) is unchanged, and so are small files and keyless tables.
+1. **Stage** - the file is streamed in chunks and checked exactly like before (type, `NOT NULL`, `CHECK`, foreign keys; rejects are recorded). Every valid row goes into ONE committed UNLOGGED table `sweep_stage._all_<token>` with its record number. The target is not touched. `--max-rejects` is enforced here, before any batch.
+2. **Prepare** - an index on key + record number; the key range is cut into batches of about `SWEEP_DELTA_BATCH_ROWS` rows (default **5,000,000**) so that every version of a key falls into the same batch. With alternate unique keys a **pre-pass** works over the last version of every key in hash slices that fit in memory and marks the rows that lose an alternate-key duplicate (last row wins, as in a normal load), so the result does not depend on where a batch ends.
+3. **Batches** - one transaction per batch: take the batch rows, keep the last version of every key (older versions are counted as duplicates, "superseded"), drop the alternate-key losers, probe the alternate keys against the target, upsert, `COMMIT`; counters and rejects are committed with the batch. A transient error (S3 / connection) re-runs only that batch (an upsert is idempotent).
+4. **Finish** - row-count check over all phases (`read = inserted + updated + unchanged + rejected + duplicates`, and every staged row reached exactly one batch), rejects and the `load_log` row, staging dropped.
+- The log shows every phase and batch (`batch 3/8 committed - 5,000,000 rows: ... inserted, ... updated, ... unchanged, ... rejected, ... superseded/duplicate`) plus the step timings and the alternate-key plan of each batch.
+- `SWEEP_DELTA_BATCH_ROWS=0` turns it off (the old single transaction, chunked). `SWEEP_DELTA_WORK_MEM` (default `1GB`) is the `work_mem` of a batch and of the prepare steps.
+
+### Changed - behaviour of a big keyed file
+- **No longer all-or-nothing:** a failure in phase 3 leaves the batches that already committed in the target; the file is not marked as loaded and the error says how many batches are committed. Load it again to reload it from the start - the result is the same. A failure in phase 1 or 2 changes nothing in the target.
+- Needs the `sweep_stage` schema (created automatically when the loading role may; see `--staging`) whatever `--staging` says. Delta staging tables have a name derived from the file, so the leftovers of a crashed run are replaced by the next load of that file; a failed load drops them.
+- Only a sample (200 rows per batch) of the superseded rows keeps its data in `sweep_ctl.load_rejects`; all of them are counted in the summary and the counters.
+
+### Internal
+- `staged_chunk` was split (`staged_validate`, `counts_echo`, `rejects_echo`, `max_rejects_sql`); the SQL text is unchanged (golden files untouched). New module `oracle/oracle_06_delta.py`; `StageNames` gained the delta tables.
+- Tests (`tests/test_delta_load.py`, 21): same result and counts as one transaction (repeated keys inside / across batches and chunks, composite text key, partitioned target, NULL in a unique key), alternate-key losers decided over the whole file, alternate keys held by rows already in the table, two alternate keys, rejects (type / NOT NULL / CHECK / FK) reconcile, reject limit stops before the table is touched, failure in batch 2 keeps batch 1 and a rerun completes, only the failed batch re-runs after a transient error, truncated stream, leftover staging of a crashed run, keyless / small / `0` stay on the old paths, settings and batch predicates. The older chunked-path tests now pass `delta_rows=0`.
+
+---
+
 ## [5.8.6] - 2026-12-04
 
 Load diagnostics and a safer key probe, after two big loads of a 759-partition table stalled for 10-16 hours inside the alternate-key probe (`ALT_KEY_CONFLICT`) while the sessions were busy on the CPU with no wait event.

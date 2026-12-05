@@ -1,0 +1,329 @@
+"""5.8.8 delta (batched) load of big keyed files: same result as the single-pass load, committed batches, rerun after a failure."""
+import logging
+import re
+
+import pytest
+
+import sweep_common as c
+from oracle import oracle_06_delta as d
+from oracle import oracle_06_load_data as o6
+from oracle import oracle_06_pipeline as pl
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def _fresh(pg_db):
+    o6.META_CACHE.clear()
+    o6.PK_CACHE.clear()
+    pl.ensure_reject_table()
+    c.run_psql(f"TRUNCATE {pl.REJECT_TABLE}")
+    c.run_psql("CREATE SCHEMA IF NOT EXISTS sweep_stage")
+    yield
+
+
+def _t(schema, table, ddl):
+    c.run_psql(f'CREATE SCHEMA IF NOT EXISTS "{schema}"; DROP TABLE IF EXISTS "{schema}"."{table}" CASCADE; '
+               f'CREATE TABLE "{schema}"."{table}" ({ddl});')
+
+
+def _q(sql):
+    return c.run_psql(sql, tuples_only=True)
+
+
+def _job(path, schema, table):
+    return {"uri": str(path), "target_schema": schema, "target_table": table, "size_bytes": path.stat().st_size,
+            "size_mb": 0.01, "filename": path.name, "file_format": "gzip"}
+
+
+def _load(gz_file, name, text, schema, table, **kw):
+    o6.META_CACHE.clear()
+    return o6.load_single_file(_job(gz_file(name, text), schema, table), worker_id=1, **kw)
+
+
+def _single(gz_file, name, text, schema, table, **kw):
+    return _load(gz_file, name, text, schema, table, **kw)                        # a small file: one transaction
+
+
+def _delta(gz_file, name, text, schema, table, rows=3, batch=4, **kw):
+    return _load(gz_file, name, text, schema, table, chunk_rows=rows, chunk_min_mb=0, delta_rows=batch, **kw)
+
+
+def _no_stage_tables():
+    return _q("SELECT count(*) FROM pg_class WHERE relnamespace = to_regnamespace('sweep_stage') AND relkind IN ('r','p')")
+
+
+def _state(schema, table, order="id"):
+    return _q(f'SELECT coalesce(string_agg(t::text, \';\' ORDER BY {order}), \'\') FROM "{schema}"."{table}" t')
+
+
+def _counts(o):
+    return (o.inserted, o.updated, o.unchanged, o.rejected, o.duplicates, o.read)
+
+
+def _same(gz_file, ddl, body, order="id", **kw):
+    """Loads `body` once in one transaction and once as a delta (3-row chunks, 4-row batches); both must agree."""
+    _t("ds", "single", ddl)
+    _t("ds", "delta", ddl)
+    a = _single(gz_file, "a.csv.gz", body, "ds", "single")
+    b = _delta(gz_file, "b.csv.gz", body, "ds", "delta", **kw)
+    assert a.status == "SUCCESS", a.error
+    assert b.status == "SUCCESS", b.error
+    assert (a.path, b.path) == ("staged", "staged, delta batches")
+    assert b.staging == "cluster"
+    assert _counts(b) == _counts(a), (_counts(a), _counts(b))
+    assert b.read == b.inserted + b.updated + b.unchanged + b.rejected + b.duplicates
+    assert _state("ds", "delta", order) == _state("ds", "single", order)
+    assert _no_stage_tables() == "0"
+    return a, b
+
+
+# ----------------------------------------------------------------------------- same result as one transaction
+def test_repeated_keys_inside_and_across_batches_give_the_single_pass_result(gz_file):
+    body = ("id,v,n\n" + "".join(f"{i},v{i},{i}\n" for i in range(1, 13))
+            + "3,v3b,30\n1,v1b,10\n12,v12b,120\n3,v3c,33\n7,v7b,70\n")            # older versions of keys in every batch
+    a, b = _same(gz_file, "id int primary key, v text, n int", body)
+    assert b.duplicates == 5 and b.inserted == 12
+    assert _q("SELECT v FROM ds.delta WHERE id = 3") == "v3c"                      # the LAST line wins
+
+
+def test_second_delivery_counts_updated_and_unchanged(gz_file):
+    ddl = "id int primary key, v text"
+    _t("d2", "t", ddl)
+    first = "id,v\n" + "".join(f"{i},v{i}\n" for i in range(1, 11))
+    assert _delta(gz_file, "a.csv.gz", first, "d2", "t").inserted == 10
+    second = "id,v\n" + "".join(f"{i},{'new' if i % 3 == 0 else 'v' + str(i)}\n" for i in range(1, 11)) + "3,newer\n"
+    o = _delta(gz_file, "b.csv.gz", second, "d2", "t")
+    assert (o.inserted, o.updated, o.unchanged, o.duplicates, o.read) == (0, 3, 7, 1, 11)
+    assert _q("SELECT v FROM d2.t WHERE id = 3") == "newer"
+
+
+def test_the_load_runs_in_several_committed_batches(gz_file, caplog):
+    _t("d3", "t", "id int primary key, v text")
+    body = "id,v\n" + "".join(f"{i},v{i}\n" for i in range(1, 13))
+    with caplog.at_level(logging.INFO):
+        o = _delta(gz_file, "a.csv.gz", body, "d3", "t", batch=4)
+    assert o.status == "SUCCESS" and o.inserted == 12
+    committed = [r.getMessage() for r in caplog.records if "committed -" in r.getMessage()]
+    assert len(committed) == 3 and "batch 1/3 committed" in committed[0] and "batch 3/3 committed" in committed[2]
+    assert o.path == "staged, delta batches"
+
+
+def test_composite_text_key_across_batches(gz_file):
+    body = ("a,b,v\n" + "".join(f"k{i % 4},{i},v{i}\n" for i in range(1, 11)) + "k1,1,again\nk3,3,again\n")
+    a, b = _same(gz_file, "a text, b int, v text, primary key (a, b)", body, order="a, b")
+    assert b.duplicates == 2
+
+
+# ----------------------------------------------------------------------------- alternate keys
+def test_alternate_key_losers_are_decided_over_the_whole_file_not_per_batch(gz_file):
+    # id 1 and id 12 share code A (different batches, last row wins); id 5 moves from code B to C and id 6 takes B (no clash: the
+    # last version of 5 is C); id 8 and id 2 both want code D inside the same batch.
+    body = ("id,code,v\n1,A,x\n2,D,x\n3,E,x\n4,F,x\n5,B,x\n6,G,x\n7,H,x\n8,I,x\n9,J,x\n10,K,x\n11,L,x\n12,A,x\n"
+            "5,C,y\n6,B,y\n8,D,y\n")
+    a, b = _same(gz_file, "id int primary key, code text unique, v text", body)
+    assert b.duplicates >= 3
+    assert _q("SELECT string_agg(id::text, ',' ORDER BY id) FROM ds.delta WHERE code = 'A'") == "12"
+
+
+def test_alternate_key_used_by_a_row_that_is_already_in_the_table_is_rejected_in_every_batch(gz_file):
+    ddl = "id int primary key, code text unique, v text"
+    for name in ("single", "delta"):
+        _t("ds", name, ddl)
+        c.run_psql(f"INSERT INTO ds.{name} VALUES (100, 'X', 'old'), (101, 'Y', 'old')")
+    body = "id,code,v\n1,a,x\n2,X,x\n3,c,x\n4,d,x\n5,e,x\n6,Y,x\n7,g,x\n8,h,x\n"
+    a = _single(gz_file, "a.csv.gz", body, "ds", "single")
+    b = _delta(gz_file, "b.csv.gz", body, "ds", "delta")
+    assert (a.status, b.status) == ("SUCCESS", "SUCCESS")
+    assert _counts(b) == _counts(a) and b.rejected == 2
+    assert _state("ds", "delta") == _state("ds", "single")
+    assert _q(f"SELECT string_agg(row_no || ':' || reason, ',' ORDER BY row_no) FROM {pl.REJECT_TABLE} WHERE target_table = 'delta'") \
+        == _q(f"SELECT string_agg(row_no || ':' || reason, ',' ORDER BY row_no) FROM {pl.REJECT_TABLE} WHERE target_table = 'single'") == "2:ALT_KEY_CONFLICT,6:ALT_KEY_CONFLICT"
+
+
+def test_two_alternate_keys(gz_file):
+    body = ("id,c1,c2\n1,a,p\n2,b,q\n3,c,r\n4,d,s\n5,e,t\n6,f,u\n7,g,v\n8,h,w\n9,a,x\n10,i,p\n11,j,y\n12,k,z\n")
+    a, b = _same(gz_file, "id int primary key, c1 text unique, c2 text unique", body)
+    assert b.duplicates == 1                       # id 1 loses c1 'a' to id 9; as a loser it no longer competes for c2 'p' with id 10
+
+
+def test_null_in_a_unique_key_column_loads_every_such_row(gz_file):
+    body = "a,v\n1,x\n,n1\n2,x\n,n2\n3,x\n4,x\n,n3\n5,x\n1,again\n"
+    a, b = _same(gz_file, "a int unique, v text", body, order="a nulls last, v", rows=2, batch=3)
+    assert b.inserted == 8 and b.duplicates == 1
+
+
+# ----------------------------------------------------------------------------- rejects
+def test_rejects_reconcile_like_a_single_pass(gz_file):
+    ddl = "id int primary key, v text not null, n int check (n >= 0), pid int references ds.parent(id)"
+    _t("ds", "parent", "id int primary key")
+    c.run_psql("INSERT INTO ds.parent VALUES (1), (2)")
+    for name in ("single", "delta"):
+        _t("ds", name, ddl)
+    body = ("id,v,n,pid\n1,a,1,1\n2,,2,1\n3,c,x,1\n4,d,-4,1\n5,e,5,9\n6,f,6,2\n7,g,7,\n8,h,8,1\n9,i,9,2\n10,j,10,1\n6,f2,66,2\n11,k,11,1\n")
+    a = _single(gz_file, "a.csv.gz", body, "ds", "single")
+    b = _delta(gz_file, "b.csv.gz", body, "ds", "delta")
+    assert (a.status, b.status) == ("SUCCESS", "SUCCESS")
+    assert _counts(b) == _counts(a) and b.rejected == 4
+    assert _state("ds", "delta") == _state("ds", "single")
+    sel = (f"SELECT string_agg(row_no || ':' || reason, ',' ORDER BY row_no) FROM {pl.REJECT_TABLE} "
+           "WHERE target_table = '{}' AND reason <> 'DUP_IN_FILE'")
+    assert _q(sel.format("delta")) == _q(sel.format("single"))
+    assert {(r["reason"], r["n"]) for r in b.reject_summary} >= {("BAD_VALUE", 1), ("NOT_NULL", 1), ("CHECK", 1), ("FK_MISSING", 1)}
+    assert ("DUP_IN_FILE", 1) in {(r["reason"], r["n"]) for r in b.reject_summary}
+
+
+def test_reject_limit_stops_the_file_before_the_table_is_touched(gz_file):
+    _t("d4", "t", "id int primary key, v text not null")
+    body = "id,v\n" + "".join(f"{i},\n" for i in range(1, 7)) + "100,ok\n"
+    o = _delta(gz_file, "a.csv.gz", body, "d4", "t", rows=2, max_rejects=5)
+    assert o.status == "FAILED" and "Too many rejected rows" in o.error
+    assert _q("SELECT count(*) FROM d4.t") == "0"
+    assert _q(f"SELECT count(*) FROM {c.LOAD_LOG_TABLE}") == "0"
+    assert _no_stage_tables() == "0"
+    assert _q(f"SELECT count(*) FROM {pl.REJECT_TABLE} WHERE file_status = 'FILE_FAILED'") != "0"        # the sample is kept for review
+
+
+# ----------------------------------------------------------------------------- failure and rerun
+def _break_batch(monkeypatch, which, message="division by zero", times=1):   # the batch script fails with a data error
+    real = d.batch_sql
+    calls = []
+
+    def patched(*a, **k):
+        i = a[8] if len(a) > 8 else k["i"]
+        calls.append(i + 1)
+        script = real(*a, **k)
+        if i + 1 == which and calls.count(which) <= times:
+            script = script.replace("BEGIN;\n", f"BEGIN;\nDO $$ BEGIN RAISE EXCEPTION '{message}'; END $$;\n", 1)
+        return script
+    monkeypatch.setattr(d, "batch_sql", patched)
+    return calls
+
+
+def test_a_failure_in_a_later_batch_keeps_the_earlier_ones_and_a_rerun_completes_the_file(gz_file, monkeypatch):
+    _t("d5", "t", "id int primary key, v text")
+    body = "id,v\n" + "".join(f"{i},v{i}\n" for i in range(1, 13)) + "2,v2b\n"
+    real = d.batch_sql
+    _break_batch(monkeypatch, 2)
+    o = _delta(gz_file, "a.csv.gz", body, "d5", "t")
+    assert o.status == "FAILED" and re.search(r"Delta load stopped in batch 2 of \d", o.error) and "already committed" in o.error
+    committed = int(_q("SELECT count(*) FROM d5.t"))
+    assert 0 < committed < 12                                                      # the first batch only
+    assert _q(f"SELECT count(*) FROM {c.LOAD_LOG_TABLE}") == "0"                    # the file is not marked as loaded
+    assert _no_stage_tables() == "0"
+    monkeypatch.setattr(d, "batch_sql", real)
+    o = _delta(gz_file, "a.csv.gz", body, "d5", "t")
+    assert o.status == "SUCCESS" and o.read == o.inserted + o.updated + o.unchanged + o.rejected + o.duplicates
+    assert (o.inserted, o.unchanged, o.duplicates) == (12 - committed, committed, 1)
+    assert _q("SELECT count(*), max(v) FILTER (WHERE id = 2) FROM d5.t").replace(" ", "") == "12|v2b"
+    assert _q(f"SELECT count(*) FROM {c.LOAD_LOG_TABLE}") == "1"
+    assert _no_stage_tables() == "0"
+
+
+def test_a_transient_error_re_runs_only_the_failed_batch(gz_file, monkeypatch):
+    import subprocess
+    _t("d6", "t", "id int primary key, v text")
+    body = "id,v\n" + "".join(f"{i},v{i}\n" for i in range(1, 13))
+    real = d.run_psql_script_stream
+    ran, failed = [], []
+
+    def flaky(segments, **kw):
+        segments = list(segments)
+        script = "".join(x for x in segments if isinstance(x, str))
+        label = next((f"batch {n}" for n in range(1, 9) if f"batch {n}/" in script and "CREATE TEMP TABLE _c" in script), None)
+        if label:
+            ran.append(label)
+            if label == "batch 2" and not failed:
+                failed.append(1)
+                return subprocess.CompletedProcess([], 1, "", "psql: error: server closed the connection unexpectedly")
+        return real(iter(segments), **kw)
+    monkeypatch.setattr(d, "run_psql_script_stream", flaky)
+    o = _delta(gz_file, "a.csv.gz", body, "d6", "t")
+    assert o.status == "SUCCESS", o.error
+    assert (o.inserted, o.read) == (12, 12)
+    assert ran.count("batch 2") == 2 and ran.count("batch 1") == 1 and ran.count("batch 3") == 1   # only the failed batch ran again
+    assert _q("SELECT count(*) FROM d6.t") == "12" and _no_stage_tables() == "0"
+
+
+def test_a_truncated_stream_commits_nothing_and_leaves_no_staging(pg_db, tmp_path):
+    import gzip
+    _t("d7", "t", "a int primary key, b int")
+    good = gzip.compress(("a,b\n" + "".join(f"{i},{i}\n" for i in range(20000))).encode())
+    bad = tmp_path / "bad.csv.gz"
+    bad.write_bytes(good[: len(good) // 2])
+    o6.META_CACHE.clear()
+    o = o6.load_single_file(_job(bad, "d7", "t"), worker_id=1, chunk_rows=1000, chunk_min_mb=0, delta_rows=5000)
+    assert o.status == "FAILED"
+    assert _q("SELECT count(*) FROM d7.t") == "0" and _no_stage_tables() == "0"
+
+
+# ----------------------------------------------------------------------------- when it is (not) used
+def test_a_keyless_table_keeps_the_plain_chunked_path(gz_file):
+    _t("d8", "t", "a int, b int")
+    o = _delta(gz_file, "a.csv.gz", "a,b\n1,1\n2,2\n3,3\n4,4\n", "d8", "t")
+    assert o.status == "SUCCESS" and o.path == "staged, chunked" and o.inserted == 4
+
+
+def test_delta_rows_zero_turns_the_batches_off(gz_file):
+    _t("d9", "t", "id int primary key, v text")
+    o = _load(gz_file, "a.csv.gz", "id,v\n1,a\n2,b\n3,c\n1,z\n", "d9", "t", chunk_rows=2, chunk_min_mb=0, delta_rows=0)
+    assert o.status == "SUCCESS" and o.path == "staged, chunked"
+
+
+def test_small_files_are_not_batched(gz_file):
+    _t("da", "t", "id int primary key, v text")
+    o = _load(gz_file, "a.csv.gz", "id,v\n1,a\n2,b\n", "da", "t", delta_rows=4)           # below chunk_min_mb: single pass
+    assert o.status == "SUCCESS" and o.path == "staged"
+
+
+def test_a_leftover_staging_table_of_a_crashed_run_is_replaced(gz_file):
+    _t("db", "t", "id int primary key, v text")
+    body = "id,v\n1,a\n2,b\n3,c\n"
+    names = d.delta_names(str(gz_file("a.csv.gz", body)), "db", "t")
+    c.run_psql(f"CREATE UNLOGGED TABLE {names.all} (x int); CREATE UNLOGGED TABLE {names.raw} (x int);")
+    o = _delta(gz_file, "a.csv.gz", body, "db", "t")
+    assert o.status == "SUCCESS" and o.inserted == 3 and _no_stage_tables() == "0"
+
+
+def test_a_partitioned_target(gz_file):
+    ddl = ("id int, day int, v text, primary key (id, day), unique (v, day)) PARTITION BY RANGE (day); "
+           "CREATE TABLE ds.part_{n}_1 PARTITION OF ds.{n} FOR VALUES FROM (0) TO (10); "
+           "CREATE TABLE ds.part_{n}_2 PARTITION OF ds.{n} FOR VALUES FROM (10) TO (100")
+    for n in ("single", "delta"):
+        c.run_psql(f"CREATE SCHEMA IF NOT EXISTS ds; DROP TABLE IF EXISTS ds.{n} CASCADE; CREATE TABLE ds.{n} ({ddl.format(n=n)});")
+    body = "id,day,v\n" + "".join(f"{i},{i % 20},v{i}\n" for i in range(1, 25)) + "5,5,v5b\n21,1,v21b\n"
+    o6.META_CACHE.clear()
+    a = _single(gz_file, "a.csv.gz", body, "ds", "single")
+    b = _delta(gz_file, "b.csv.gz", body, "ds", "delta")
+    assert (a.status, b.status) == ("SUCCESS", "SUCCESS"), (a.error, b.error)
+    assert _counts(a) == _counts(b)
+    assert _state("ds", "delta", "id, day") == _state("ds", "single", "id, day")
+
+
+# ----------------------------------------------------------------------------- units
+def test_settings_parse(monkeypatch):
+    assert d.delta_batch_rows({}) == 5_000_000
+    assert d.delta_batch_rows({"SWEEP_DELTA_BATCH_ROWS": "2_000_000"}) == 2_000_000
+    assert d.delta_batch_rows({"SWEEP_DELTA_BATCH_ROWS": "0"}) == 0
+    with pytest.raises(ValueError):
+        d.delta_batch_rows({"SWEEP_DELTA_BATCH_ROWS": "five million"})
+    assert d.delta_work_mem({}) == "1GB" and d.delta_work_mem({"SWEEP_DELTA_WORK_MEM": "512 MB"}) == "512MB"
+    with pytest.raises(ValueError):
+        d.delta_work_mem({"SWEEP_DELTA_WORK_MEM": "1GB; DROP TABLE x"})
+
+
+def test_batch_predicates_cover_every_key_exactly_once():
+    meta = {"columns": {"a": {"type": "text"}, "b": {"type": "integer"}}}
+    plan = {"arbiter": {"name": "pk", "cols": ["a", "b"]}}
+    bounds = [["k", "5"], ["m", "1"]]
+    p = [d.batch_predicate(plan, meta, bounds, i) for i in range(3)]
+    assert "NOT (" in p[0] and "< ('k'::text, '5'::integer)" in p[0]
+    assert ">= ('k'::text, '5'::integer)" in p[1] and "< ('m'::text, '1'::integer)" in p[1] and "IS NOT NULL" in p[1]
+    assert ">= ('m'::text, '1'::integer)" in p[2] and "<" not in p[2].replace("<>", "")
+    assert d.batch_predicate(plan, meta, [], 0) == "TRUE"
+
+
+def test_staging_names_are_stable_per_file_and_differ_between_files():
+    a, b = d.delta_names("s3://b/x.gz", "s", "t"), d.delta_names("s3://b/x.gz", "s", "t")
+    assert a.all == b.all and a.all != d.delta_names("s3://b/y.gz", "s", "t").all
+    assert "sweep_stage" in a.all and a.all in d.cleanup_sql(a) and a.akd in d.cleanup_sql(a)

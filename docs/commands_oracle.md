@@ -1,4 +1,4 @@
-# SWEEP CLI Command Reference - Oracle Migration Track (v5.8.6)
+# SWEEP CLI Command Reference - Oracle Migration Track (v5.8.8)
 
 Complete command reference for the **Oracle Migration Track** of the SWEEP Unified Data Migration Framework.
 
@@ -369,7 +369,11 @@ python3 sweep.py oracle load-data --min-size-mb 100 --max-size-mb 1000 --workers
 python3 sweep.py oracle load-data --min-size-mb 1000 --workers 2 --bg
 ```
 
-### Step 06 options (v5.8.6)
+### Delta mode (v5.8.8) - big files with repeated keys
+
+Without `--fast-bulk` a load is an upsert load. A big file (compressed size >= `--chunk-min-mb`, chunked) whose table has a primary / unique key is loaded in **committed batches** instead of one transaction: every valid row is staged once in `sweep_stage._all_<token>`, the key range is cut into batches of `SWEEP_DELTA_BATCH_ROWS` rows (default 5,000,000, `0` = off), and each batch keeps the **last version of every key** (the last line wins), checks alternate keys and upserts in its own transaction. Alternate-key duplicates inside the file are decided by a pre-pass over the whole file, so the result does not depend on the batch borders. The log shows `batch N/M committed - ...` lines. A failed batch leaves the earlier ones committed and the file unmarked - load it again (idempotent). `--fast-bulk` and small / keyless files are not affected. Details: `CHANGELOG_v5.8.8.md`.
+
+### Step 06 options (v5.8.8)
 
 ```bash
 python3 sweep.py oracle load-data                           # default: rejected rows never fail a file (--max-rejects 0)
