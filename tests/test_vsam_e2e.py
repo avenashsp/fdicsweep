@@ -54,7 +54,7 @@ def repo(tmp_path, pg_db):
     data = tmp_path / "data" / "batch"
     data.mkdir(parents=True)
     env = dict(os.environ, PGDATABASE=pg_db, VSAM_BASE=str(tmp_path / "data"), PYTHONPATH=str(dst),
-               SWEEP_CONNECT_RETRIES="0")
+               SWEEP_CONNECT_RETRIES="0", VSAM_FORCE_PK="1")        # keyed mode; the keyless default has its own tests
     env.pop("VSAM_COPYBOOK_DIR", None)
     return dst, data, env
 
@@ -243,8 +243,12 @@ def test_unchanged_files_are_skipped_and_changed_ones_reload(repo):
     run_steps(repo_dir, env, STEPS[:6])
     first = q("SELECT string_agg(DISTINCT s3_etag, ',') FROM sweep_ctl.load_log WHERE s3_etag IS NOT NULL AND s3_last_modified IS NOT NULL AND s3_size > 0")
     assert first
+    ach_logged = q("SELECT count(*) FROM sweep_ctl.load_log WHERE uri LIKE '%ACHFILE%' AND status = 'SUCCESS'")
     r = run_step6(repo_dir, env)
-    assert r.returncode == 0 and "Nothing to do" in r.stdout + r.stderr          # nothing changed -> skipped
+    assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
+    # nothing changed: the keyed ACHFILE is skipped, the keyless BCSXREF is truncated and loaded again (every run)
+    assert "Nothing to do" not in r.stdout + r.stderr
+    assert q("SELECT count(*) FROM sweep_ctl.load_log WHERE uri LIKE '%ACHFILE%' AND status = 'SUCCESS'") == ach_logged
     # re-delivered file: same name, new content -> loaded again (keyed table: only that file's keys change)
     f = data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv"
     write_csv(f, HDR, [["B", "104", "9.5", "1001", "2024-01-01", "n"]])
@@ -255,7 +259,7 @@ def test_unchanged_files_are_skipped_and_changed_ones_reload(repo):
     assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
     assert q("SELECT status_code FROM bss01104.stg_achfile_v WHERE account_number = '1001'") == "B"
     assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "5"                # nothing deleted
-    assert q("SELECT count(*) FROM bcs.stg_bcsxref_rec_v") == "5"                 # the unchanged keyless table was not touched
+    assert q("SELECT count(*) FROM bcs.stg_bcsxref_rec_v") == "5"                 # keyless table: reloaded, same rows
 
 
 def test_a_failing_keyless_load_rolls_back_and_keeps_the_old_snapshot(repo):
@@ -281,15 +285,41 @@ def test_a_failing_keyless_load_rolls_back_and_keeps_the_old_snapshot(repo):
     assert q("SELECT count(*) FROM sweep_ctl.load_rejects WHERE reason = 'BAD_VALUE' AND file_status = 'LOADED'") == "1"
 
 
-def test_a_copybook_key_that_cannot_be_applied_is_an_error(repo):
+def test_duplicate_keys_in_a_file_load_the_last_row_and_reject_the_older_copies(repo):
     repo_dir, data, env = repo
     write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv", HDR, [
-        ["A", "104", "1.5", "1001", "2024-01-01", "x"], ["A", "104", "2.5", "1001", "2024-01-01", "same key twice"]])
+        ["A", "104", "1.5", "1001", "2024-01-01", "first"], ["A", "104", "2.5", "1001", "2024-01-01", "last"]])
     run_steps(repo_dir, env, STEPS[:5])
     r = run_step6(repo_dir, env)
-    assert r.returncode != 0
+    assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
+    assert q("SELECT count(*), min(extra_note) FROM bss01104.stg_achfile_v") == "1|last"
+    assert q("SELECT count(*) FROM sweep_ctl.load_rejects WHERE reason = 'DUP_IN_FILE'") == "1"
+    ach = load_summary(repo_dir)["stg_achfile_v"]
+    assert (ach["total recs"], ach["inserted"], ach["duplicates dropped"]) == (2, 1, 1)
+
+
+def test_a_key_column_missing_from_the_file_fails_the_file_and_loads_nothing(repo):
+    repo_dir, data, env = repo
+    write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv", ["status_code", "b_korg", "amount", "effective_date", "extra_note"],
+              [["A", "104", "1.5", "2024-01-01", "x"]])
+    run_steps(repo_dir, env, STEPS[:2])
+    r = subprocess.run([sys.executable, "-m", "vsam.vsam_03_type_gate"], cwd=repo_dir, env=env, capture_output=True, text=True, timeout=300)
+    assert "KEY_COLS_MISSING" in r.stdout + r.stderr or "missing" in (r.stdout + r.stderr).lower()
+    run_steps(repo_dir, env, STEPS[3:5])
+    r = run_step6(repo_dir, env)
     assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "0"
-    assert "cannot be applied" in r.stdout + r.stderr
+    assert q("SELECT count(*) FROM sweep_ctl.load_log WHERE uri LIKE '%ACHFILE%' AND status = 'SUCCESS'") == "0"
+
+
+def test_null_key_rows_are_rejected(repo):
+    repo_dir, data, env = repo
+    write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv", HDR, [
+        ["A", "104", "1.5", "1001", "2024-01-01", "ok"], ["A", "104", "2.5", "", "2024-01-01", "blank key"]])
+    run_steps(repo_dir, env, STEPS[:5])
+    r = run_step6(repo_dir, env)
+    assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
+    assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "1"
+    assert q("SELECT count(*) FROM sweep_ctl.load_rejects WHERE reason = 'PK_BLANK'") == "1"
 
 
 def run_steps_collect(repo_dir, env, names, *extra):
@@ -334,8 +364,9 @@ def test_step_summaries_show_the_requested_fields_with_accurate_values(repo):
         assert s2[f"- {sch}"] == str(per_schema.get(sch, 0)), (sch, per_schema)
     assert s2["- bss01104"] == "1" and s2["- bss01105"] == "0"
     # STEP 3: ACHFILE has a copybook key (valid), BCSXREF only a reported candidate
-    assert (s3["files profiled"], s3["files with pk"], s3["- copybook pk"], s3["- candidate pk"]) == ("2", "2", "1", "1")
-    assert (s3["PK passed files"], s3["PK failed files"], s3["files with korg col"], s3["columns with type issues"]) == ("1", "0", "1", "0")
+    assert s3["primary keys"] == "--force-pk"
+    assert (s3["files profiled"], s3["files with pk"], s3["- copybook pk"], s3["- candidate pk (not applied)"]) == ("2", "1", "1", "1")
+    assert (s3["PK passed files"], s3["PK failed files (key column missing in the file)"], s3["files with korg col"], s3["columns with type issues"]) == ("1", "0", "1", "0")
     # STEP 4 / 5: what was generated is what was applied (tables in every active schema + bcs, keys on the ACHFILE copies)
     assert s4["tables generated"] == s5["tables applied"] and s4["schemas generated"] == s5["schemas applied"]
     assert s4["pk generated"] == s5["pk applied"] and int(s5["pk applied"]) >= 1
@@ -379,3 +410,65 @@ def test_every_mapping_table_exists_in_every_active_schema_even_without_an_s3_fi
     s4, s5 = summary_of(out["vsam_04_generate_ddl"]), summary_of(out["vsam_05_apply_ddl"])
     assert int(s4["tables generated"]) == int(s5["tables applied"]) >= 30 and s4["schemas generated"] == s5["schemas applied"] == "10"
     assert "no S3 file mapped" in out["vsam_04_generate_ddl"] and "stg_blkfund_wrk_rec_v" in out["vsam_04_generate_ddl"]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Default (no --force-pk): every table is keyless and every run truncates and reloads it
+# ---------------------------------------------------------------------------------------------------------------------
+@pytest.fixture()
+def keyless_repo(repo):
+    repo_dir, data, env = repo
+    env = {k: v for k, v in env.items() if k != "VSAM_FORCE_PK"}
+    return repo_dir, data, env
+
+
+PK_SQL = ("SELECT count(*) FROM pg_index WHERE indrelid = 'bss01104.stg_achfile_v'::regclass AND indisprimary")
+
+
+def test_default_run_creates_no_primary_keys_and_reloads_every_table_every_run(keyless_repo):
+    repo_dir, data, env = keyless_repo
+    write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv", HDR, [
+        ["A", "104", "1.5", "1001", "2024-01-01", "first"], ["A", "104", "2.5", "1001", "2024-01-01", "same key twice"],
+        ["A", "104", "3.5", "", "2024-01-01", "blank key"]])
+    run_steps(repo_dir, env, STEPS[:5])
+    assert q(PK_SQL) == "0"                                                                  # no key although the copybook has one
+    assert "ALTER TABLE" not in (repo_dir / "vsam" / "outputs" / "gen_ddl" / "all_pk.sql").read_text()
+    r = run_step6(repo_dir, env)
+    assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
+    assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "3"                           # no key: nothing rejected as duplicate / blank
+    assert "truncate + reload" in r.stdout and "primary keys" in r.stdout
+    ach = load_summary(repo_dir)["stg_achfile_v"]
+    assert ach["load strategy"] == "truncate + reload" and ach["table rows after"] == 3 and ach["PK source"] in ("none", "NONE", "-", None, "")
+    # second run, file unchanged: the table is truncated and loaded again (never skipped)
+    r = run_step6(repo_dir, env)
+    assert r.returncode == 0 and "Nothing to do" not in r.stdout + r.stderr
+    assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "3"
+    ach = load_summary(repo_dir)["stg_achfile_v"]
+    assert (ach["table rows before"], ach["rows removed by truncate"], ach["table rows after"]) == (3, 3, 3)
+    assert q(PK_SQL) == "0"
+
+
+def test_a_table_that_already_has_a_key_is_upserted_even_without_the_flag(repo):
+    repo_dir, data, env = repo                                                              # env has VSAM_FORCE_PK=1 for the DDL steps
+    write_csv(data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv", HDR, [["A", "104", "1.5", "1001", "2024-01-01", "x"]])
+    run_steps(repo_dir, env, STEPS[:5])
+    assert q(PK_SQL) == "1"
+    plain = {k: v for k, v in env.items() if k != "VSAM_FORCE_PK"}
+    f = data / "FDICSWP_FDIC_ACHFILE_FLAT_20240101.csv"
+    write_csv(f, HDR, [["B", "104", "1.5", "1001", "2024-01-01", "x"], ["A", "104", "2.5", "1002", "2024-01-01", "y"]])
+    r = run_step6(repo_dir, plain)
+    assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
+    assert q("SELECT count(*) FROM bss01104.stg_achfile_v") == "2"
+    ach = load_summary(repo_dir)["stg_achfile_v"]
+    assert ach["load strategy"] == "upsert"
+
+
+def test_validate_reports_missing_keys_only_in_force_pk_mode(keyless_repo):
+    repo_dir, data, env = keyless_repo
+    write_snapshot(data, "20240101", "A", range(1, 4), "x", 3)
+    run_steps(repo_dir, env, STEPS[:6])
+    r = subprocess.run([sys.executable, "-m", "vsam.vsam_07_validate"], cwd=repo_dir, env=env, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
+    forced = dict(env, VSAM_FORCE_PK="1")
+    r = subprocess.run([sys.executable, "-m", "vsam.vsam_07_validate"], cwd=repo_dir, env=forced, capture_output=True, text=True, timeout=300)
+    assert r.returncode != 0 and summary_of(r.stdout)["PK issues (missing / different key)"] != "0"

@@ -327,6 +327,8 @@ VSAM_STEPS = [
     "vsam_01_extract_copybooks", "vsam_02_inventory", "vsam_03_type_gate", "vsam_04_generate_ddl",
     "vsam_05_apply_ddl", "vsam_06_load_data", "vsam_07_validate",
 ]
+# VSAM steps that take --force-pk (step 06 gets it together with --workers)
+PK_STEPS = {"vsam_03_type_gate", "vsam_04_generate_ddl", "vsam_05_apply_ddl", "vsam_07_validate"}
 
 
 def step(track, module, *args):
@@ -489,6 +491,7 @@ def handle_vsam(args):
         if getattr(args, "workers", None): c.extend(["--workers", str(args.workers)])
         if getattr(args, "company", None): c.extend(["--company", args.company])
         if getattr(args, "rows", None): c.extend(["--rows", str(args.rows)])
+        if getattr(args, "force_pk", False): c.append("--force-pk")
         run_or_bg("vsam_03_type_gate", c, getattr(args, "bg", False))
 
     # Step 04: Generate DDL (pre_load + post_load)
@@ -496,12 +499,14 @@ def handle_vsam(args):
         c = step("vsam", "vsam_04_generate_ddl")
         if getattr(args, "company", None): c.extend(["--company", args.company])
         if getattr(args, "execute", False): c.append("--execute")
+        if getattr(args, "force_pk", False): c.append("--force-pk")
         run_or_bg("vsam_04_generate_ddl", c, getattr(args, "bg", False))
 
     # Step 05: Apply pre-load DDL (tables only, no PK)
     elif cmd == "apply-ddl":
         c = step("vsam", "vsam_05_apply_ddl")
         if getattr(args, "skip_meta", False): c.append("--skip-meta")
+        if getattr(args, "force_pk", False): c.append("--force-pk")
         run_or_bg("vsam_05_apply_ddl", c, getattr(args, "bg", False))
 
     # Step 06: Load data with dynamic upsert and schema segregation (includes PK application in default mode)
@@ -511,6 +516,7 @@ def handle_vsam(args):
         if getattr(args, "tables", None): c.extend(["--tables", args.tables])
         if getattr(args, "limit_files", None): c.extend(["--limit-files", str(args.limit_files)])
         if getattr(args, "force_truncate", False): c.append("--force-truncate")
+        if getattr(args, "force_pk", False): c.append("--force-pk")
         if getattr(args, "dry_run", False): c.append("--dry-run")
         if getattr(args, "reload", False): c.append("--reload")
         if getattr(args, "max_rejects", None) is not None: c.extend(["--max-rejects", str(args.max_rejects)])
@@ -524,14 +530,17 @@ def handle_vsam(args):
         if getattr(args, "exact_counts", False): c.append("--exact-counts")
         if getattr(args, "tables", None): c.extend(["--tables", args.tables])
         if getattr(args, "schema", None): c.extend(["--schema", args.schema])
+        if getattr(args, "force_pk", False): c.append("--force-pk")
         run_or_bg("vsam_07_validate", c, getattr(args, "bg", False))
 
     elif cmd == "run-all":
         workers = getattr(args, "workers", DEFAULT_WORKERS)
         extra = ["--force-truncate"] if getattr(args, "force_truncate", False) else []
+        pk = ["--force-pk"] if getattr(args, "force_pk", False) else []
         tbl = ["--tbl-col", args.tbl_col] if getattr(args, "tbl_col", None) else []
-        commands = [step("vsam", m, *(["--workers", workers, *extra] if m == "vsam_06_load_data" else tbl if m == "vsam_02_inventory" else [])) for m in VSAM_STEPS]
-        bg_cmd = [sys.executable, str(BASE_DIR / "sweep.py"), "vsam", "run-all", "--workers", str(workers), *extra, *tbl]
+        commands = [step("vsam", m, *(["--workers", workers, *extra, *pk] if m == "vsam_06_load_data" else tbl if m == "vsam_02_inventory"
+                                     else pk if m in PK_STEPS else [])) for m in VSAM_STEPS]
+        bg_cmd = [sys.executable, str(BASE_DIR / "sweep.py"), "vsam", "run-all", "--workers", str(workers), *extra, *pk, *tbl]
         pipeline_or_bg("vsam_full_pipeline", "VSAM Full", commands, bg_cmd, getattr(args, "bg", False))
 
 
@@ -550,10 +559,12 @@ def cmd_run_all(args):
     else:
         logger.info("Executing End-to-End Migration for BOTH Oracle and VSAM tracks...")
         extra = ["--force-truncate"] if getattr(args, "force_truncate", False) else []
+        pk = ["--force-pk"] if getattr(args, "force_pk", False) else []
         tbl = ["--tbl-col", args.tbl_col] if getattr(args, "tbl_col", None) else []
         oracle_cmds = [step("oracle", m, *(["--workers", workers] if m == "oracle_06_load_data" else [])) for m in ORACLE_STEPS]
-        vsam_cmds = [step("vsam", m, *(["--workers", workers, *extra] if m == "vsam_06_load_data" else tbl if m == "vsam_02_inventory" else [])) for m in VSAM_STEPS]
-        bg_cmd = [sys.executable, str(BASE_DIR / "sweep.py"), "run-all", "--track", "all", "--workers", str(workers), *extra, *tbl]
+        vsam_cmds = [step("vsam", m, *(["--workers", workers, *extra, *pk] if m == "vsam_06_load_data" else tbl if m == "vsam_02_inventory"
+                                      else pk if m in PK_STEPS else [])) for m in VSAM_STEPS]
+        bg_cmd = [sys.executable, str(BASE_DIR / "sweep.py"), "run-all", "--track", "all", "--workers", str(workers), *extra, *pk, *tbl]
         pipeline_or_bg("sweep_all_tracks", "Oracle + VSAM", oracle_cmds + vsam_cmds, bg_cmd, getattr(args, "bg", False))
 
 
@@ -578,6 +589,7 @@ def main():
     p_all.add_argument("--track", choices=["oracle", "vsam", "all"], default="all", help="Migration track to execute (default: all)")
     p_all.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help=f"Parallel workers (default: {DEFAULT_WORKERS})")
     p_all.add_argument("--force-truncate", action="store_true", help="Pass --force-truncate to the VSAM load step")
+    p_all.add_argument("--force-pk", action="store_true", help="VSAM: give every table its primary key (korg_overrides, else copybook) and upsert on it; default: no keys, every run truncates and reloads")
     p_all.add_argument("--tbl-col", choices=["headers", "copybook"], help="VSAM table column names: S3 file headers (default) or copybook column names")
     p_all.add_argument("--bg", action="store_true", help="Run full pipeline as detached background daemon")
 
@@ -695,15 +707,18 @@ def main():
     v_gate.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel workers")
     v_gate.add_argument("--company", help="Comma-separated company tokens to filter")
     v_gate.add_argument("--rows", default=None, metavar="N|all", help="Rows of each file to profile - key uniqueness, date formats, char/varchar (default: all)")
+    v_gate.add_argument("--force-pk", action="store_true", help="Verify and apply the primary key of every table that has one (korg_overrides, else copybook); default: no keys")
     v_gate.add_argument("--bg", action="store_true", help="Run in background")
 
     v_ddl = v_sub.add_parser("gen-ddl", aliases=["ddl"], help="Step 04: Generate DDL (tables + PK in gen_ddl)")
     v_ddl.add_argument("--company", help="Comma-separated companies")
     v_ddl.add_argument("--execute", action="store_true", help="Execute generated pre-load DDL")
+    v_ddl.add_argument("--force-pk", action="store_true", help="Generate the primary key of every table that has one (korg_overrides, else copybook); default: no keys")
     v_ddl.add_argument("--bg", action="store_true", help="Run in background")
 
     v_apply = v_sub.add_parser("apply-ddl", help="Step 05: Apply table DDL (tables only, no PK) to PostgreSQL")
     v_apply.add_argument("--skip-meta", action="store_true", help="Skip sweep_meta.sql")
+    v_apply.add_argument("--force-pk", action="store_true", help="Apply the primary keys generated by Step 04 --force-pk; default: no keys")
     v_apply.add_argument("--bg", action="store_true", help="Run in background")
 
     v_load = v_sub.add_parser("load-data", aliases=["load"], help="Step 06: Schema-segregated S3 streaming ingestion & dynamic upsert")
@@ -712,6 +727,7 @@ def main():
     v_load.add_argument("--tables", help="Comma-separated tables")
     v_load.add_argument("--limit-files", type=int, help="Limit files loaded")
     v_load.add_argument("--force-truncate", action="store_true", help="Allow replacing a table that already has rows and no PK in a PARTIAL run (--company/--tables/--limit-files); full runs replace such tables automatically")
+    v_load.add_argument("--force-pk", action="store_true", help="Load every table WITH its primary key and upsert on it (key column missing in the file = file fails); default: no keys, every run truncates each table and loads it again")
     v_load.add_argument("--dry-run", action="store_true", help="List the files that would be loaded without writing to the database")
     v_load.add_argument("--staging", choices=["auto", "cluster", "temp"], default=None, help="Where the big staging tables live: cluster (UNLOGGED tables in sweep_stage on the Aurora cluster volume), temp (local disk) or auto (cluster for files >= --staging-min-mb; default auto, env SWEEP_STAGING)")
     v_load.add_argument("--staging-min-mb", type=float, default=None, help="auto staging: a load whose files total at least this many (compressed MB) use cluster staging (default 256; env SWEEP_STAGING_MIN_MB)")
@@ -727,11 +743,13 @@ def main():
     v_val.add_argument("--exact-counts", action="store_true", help="Exact row count queries")
     v_val.add_argument("--tables", help="Comma-separated tables")
     v_val.add_argument("--schema", help="Validate only this schema")
+    v_val.add_argument("--force-pk", action="store_true", help="Expect the primary key of every table that has one (a missing key is a PK issue); default: no keys expected")
     v_val.add_argument("--bg", action="store_true", help="Run in background")
 
     v_runall = v_sub.add_parser("run-all", help="Execute complete VSAM 7-step pipeline end-to-end")
     v_runall.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel workers")
     v_runall.add_argument("--force-truncate", action="store_true", help="Pass --force-truncate to the VSAM load step")
+    v_runall.add_argument("--force-pk", action="store_true", help="Give every table its primary key (korg_overrides, else copybook) and upsert on it; default: no keys, every run truncates and reloads")
     v_runall.add_argument("--tbl-col", choices=["headers", "copybook"], help="Table column names: S3 file headers (default) or copybook column names")
     v_runall.add_argument("--bg", action="store_true", help="Run full pipeline in background")
 

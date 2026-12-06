@@ -43,7 +43,7 @@ def test_cli_version_and_help_run():
 def test_vsam_load_flags_are_exposed():
     out = subprocess.run([sys.executable, "sweep.py", "vsam", "load-data", "--help"], cwd=sweep.BASE_DIR,
                          capture_output=True, text=True).stdout
-    assert "--force-truncate" in out and "--dry-run" in out
+    assert "--force-truncate" in out and "--dry-run" in out and "--force-pk" in out
 
 
 def test_dead_patch_commands_are_gone():

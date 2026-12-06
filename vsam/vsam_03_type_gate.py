@@ -43,6 +43,7 @@ from sweep_common import (
     FILE_READ_ERRORS,
     norm_col,
 )
+from vsam.common_config import force_pk_enabled
 from vsam.common_colmap import effective_columns_meta
 from vsam.vsam_common import (
     _opener,
@@ -395,11 +396,17 @@ def validate_types(df, columns_meta, type_overrides=None):
     return issues
 
 
-def profile_source(source_key, rows, key_cols, target_schemas, columns_meta, mode="quality", korg_map=None, target_table=None, cb_key=None):
+def profile_source(source_key, rows, key_cols, target_schemas, columns_meta, mode="quality", korg_map=None, target_table=None, cb_key=None,
+                   force_pk=False):
     """
     Profile a single source file group (possibly multiple versions).
     Reads ONLY the latest file version for evaluation, then returns the result
     to be applied across all file versions in the group.
+
+    Keys: without `force_pk` NO key is applied (pk_cols stays empty; every run replaces the table). With `force_pk` the key is
+    the korg_overrides entry or else the copybook key (`key_cols`, from the Step 02 load matrix): a key column that is not in the
+    file is a PK_ERROR (the source is not loaded); blank / NULL key rows and duplicate keys are counted here and rejected / reduced
+    to the last row by Step 06 - they do not fail the source.
     """
     co, src = source_key.split("|", 1) if "|" in source_key else ("", source_key)
     # Sort files to find the latest version
@@ -411,11 +418,18 @@ def profile_source(source_key, rows, key_cols, target_schemas, columns_meta, mod
     latest_row = sorted_rows[0]
     first_fn = latest_row.get("s3_filename", "") or Path(latest_row["full_path"]).name
 
-    # Priority 2: If key_cols is empty, check korg_overrides in vsam_master_overrides.xlsx
-    if not key_cols:
+    # Keys apply only with --force-pk. The override sheet wins over the copybook (Step 02 already resolved it into the load
+    # matrix; the sheet is read here only when the matrix holds no key).
+    pk_source = "NONE"
+    if not force_pk:
+        key_cols = []
+    else:
         override_pkeys = get_korg_override_pkey(co, src, first_fn)
-        if override_pkeys:
+        if key_cols:
+            pk_source = "OVERRIDE" if override_pkeys else "COPYBOOK"
+        elif override_pkeys:
             key_cols = override_pkeys
+            pk_source = "OVERRIDE"
             logger.info(f"  [OVERRIDE] Using primary key from korg_overrides for {source_key}: {', '.join(key_cols)}")
 
     result = {
@@ -427,6 +441,10 @@ def profile_source(source_key, rows, key_cols, target_schemas, columns_meta, mod
         "issues": [],
         "pk_valid": False,
         "pk_cols": list(key_cols),
+        "pk_source": pk_source,
+        "force_pk": bool(force_pk),
+        "pk_null_rows": 0,
+        "pk_dup_rows": 0,
         "pk_type": "NONE",
         "schema_col": None,
         "schema_col_is_pk": "NO_SCHEMA_COL",
@@ -471,44 +489,49 @@ def profile_source(source_key, rows, key_cols, target_schemas, columns_meta, mod
     hdr_of = {m["col_name"]: (m.get("header") or m["col_name"]) for m in (columns_meta or [])}
     key_cols_df = [hdr_of.get(k, k) for k in key_cols]   # key columns as named in the file
 
-    # Keys come ONLY from the copybook KEY group or korg_overrides (every source company alike); positional discovery
-    # below is a reported candidate, never applied. Column types come from the copybook.
+    # Keys come ONLY from korg_overrides or the copybook KEY group (every source company alike), and only with --force-pk;
+    # positional discovery below is a reported candidate, never applied. Column types come from the copybook.
     has_copybook = bool(columns_meta)
-    if has_copybook:
-        result["extracted_pk_cols"] = list(key_cols) if key_cols else []
-        if key_cols:
-            col_map = resolve_df_key_cols(df.columns, key_cols_df)
-            actual_key_cols = [col_map[k] for k in key_cols_df if k in col_map]
-            if len(actual_key_cols) == len(key_cols_df):
-                is_unique, null_cnt, dup_cnt, checked_rows, msg, detail = verify_pk_uniqueness(df, actual_key_cols)
-                if is_unique:
-                    result["pk_valid"] = True
-                    result["pk_cols"] = list(key_cols)
-                    result["pk_type"] = "SINGLE" if len(key_cols) == 1 else f"COMPOSITE({len(key_cols)})"
-                    result["issues"].append(msg)
-                else:
-                    result["pk_valid"] = False
-                    result["pk_cols"] = []
-                    result["pk_type"] = "NO_PK"
-                    comp_msg = f"PK_COMPROMISED: {detail}" if detail else msg
-                    result["issues"].append(comp_msg)
-                    result["pk_error"] = f"Copybook primary key ({', '.join(key_cols)}) cannot be applied: {comp_msg}"
-                    result["status"] = "PK_ERROR"
-                    logger.error(f"  [PK ERROR] {source_key}: {result['pk_error']}. Step 06 will not load this source.")
-            else:
-                missing = [k for k in key_cols_df if k not in col_map]
-                result["pk_valid"] = False
-                result["pk_cols"] = []
-                result["pk_type"] = "NO_PK"
-                result["issues"].append(f"KEY_COLS_MISSING_IN_DATA:{','.join(missing)}")
-                result["pk_error"] = f"Copybook primary key column(s) not found in the file: {', '.join(missing)}"
-                result["status"] = "PK_ERROR"
-                logger.error(f"  [PK ERROR] {source_key}: {result['pk_error']}. Step 06 will not load this source.")
-        else:
+    if not force_pk:
+        # keyless run: nothing is applied, every run truncates the table and loads it again
+        result["extracted_pk_cols"] = []
+        result["pk_valid"] = False
+        result["pk_cols"] = []
+        result["pk_type"] = "NONE"
+        result["issues"].append("KEYLESS_RUN: no primary key is applied (use --force-pk)")
+    elif key_cols:
+        result["extracted_pk_cols"] = list(key_cols)
+        col_map = resolve_df_key_cols(df.columns, key_cols_df)
+        actual_key_cols = [col_map[k] for k in key_cols_df if k in col_map]
+        is_unique, null_cnt, dup_cnt, checked_rows, msg, detail = verify_pk_uniqueness(df, actual_key_cols)
+        if msg.startswith("KEY_COLS_MISSING_IN_DATA"):
+            missing = msg.split(":", 1)[1]
             result["pk_valid"] = False
             result["pk_cols"] = []
             result["pk_type"] = "NO_PK"
-            result["issues"].append("NO_PK_IN_COPYBOOK")
+            result["issues"].append(f"KEY_COLS_MISSING_IN_DATA:{missing}")
+            result["pk_error"] = (f"Primary key ({pk_source.lower()}) column(s) not found in the file: {missing}. "
+                                  f"With --force-pk a table is never loaded without its key")
+            result["status"] = "PK_ERROR"
+            logger.error(f"  [PK ERROR] {source_key}: {result['pk_error']}. Step 06 will not load this source.")
+        else:
+            result["pk_valid"] = True
+            result["pk_cols"] = list(key_cols)
+            result["pk_type"] = "SINGLE" if len(key_cols) == 1 else f"COMPOSITE({len(key_cols)})"
+            result["pk_null_rows"] = int(null_cnt)
+            result["pk_dup_rows"] = int(dup_cnt)
+            result["issues"].append(
+                f"PK_{pk_source}: {null_cnt} blank/NULL-key row(s) are rejected and {dup_cnt} older duplicate-key row(s) are "
+                f"rejected (the last row of each key loads) in Step 06 (of {checked_rows} rows checked)")
+            if null_cnt or dup_cnt:
+                logger.warning(f"  [PK] {source_key}: key {', '.join(key_cols)} ({pk_source.lower()}): {null_cnt} blank/NULL-key row(s), "
+                               f"{dup_cnt} duplicate-key row(s) in the latest file - rejected at load")
+    elif has_copybook:
+        result["extracted_pk_cols"] = []
+        result["pk_valid"] = False
+        result["pk_cols"] = []
+        result["pk_type"] = "NO_PK"
+        result["issues"].append("NO_PK_IN_COPYBOOK")
     else:
         # Copybook NOT present: sequential positional discovery is only a SUGGESTION. A guessed key can be
         # wrong or unstable, so it is reported as a candidate and never applied as a primary key.
@@ -637,8 +660,12 @@ def main():
     parser.add_argument("--company", help="Comma-separated company tokens to filter")
     parser.add_argument("--rows", default="all", metavar="N|all",
                         help="Rows of each file to profile (key uniqueness, date formats, char/varchar): all (default) or a number")
+    parser.add_argument("--force-pk", action="store_true",
+                        help="Apply a primary key to every table that has one: the korg_overrides entry, else the copybook key. "
+                             "Default: no key (every run truncates the table and loads it again). Env VSAM_FORCE_PK=1")
     parser.add_argument("--bg", action="store_true", help="Run in background")
     args = parser.parse_args()
+    force_pk = force_pk_enabled(args.force_pk)
     global MAX_ROWS
     try:
         MAX_ROWS = None if str(args.rows).strip().lower() == "all" else int(args.rows)
@@ -648,6 +675,8 @@ def main():
     logger.info("=" * 75)
     logger.info("SWEEP VSAM MIGRATION - STEP 03: TYPE GATE & PK VERIFICATION")
     logger.info(f"Rows profiled per file: {'all' if MAX_ROWS is None else f'{MAX_ROWS:,}'}")
+    logger.info("Primary keys: " + ("--force-pk (korg_overrides key, else copybook key; a missing key column fails the source)"
+                                    if force_pk else "OFF - every table is loaded keyless (truncate + reload); use --force-pk to apply keys"))
     logger.info("=" * 75)
 
     # Load inventory from Step 02
@@ -712,7 +741,7 @@ def main():
         try:
             result = profile_source(
                 source_key_std, rows_meta, key_cols, target_schemas, columns_meta,
-                korg_map=korg_map, target_table=target_table, cb_key=cb_key
+                korg_map=korg_map, target_table=target_table, cb_key=cb_key, force_pk=force_pk
             )
         except Exception as e:  # noqa: BLE001 - worker boundary: record the failure for this item and continue
             logger.exception(f"Error profiling {source_key_std}: {e}")
@@ -730,9 +759,10 @@ def main():
             new_pk_str = ", ".join(result["pk_cols"])
             if new_pk_str != key_cols_raw:
                 lm.loc[(lm["source_company"] == co) & (lm[src_col] == src), "key_columns"] = new_pk_str
-        elif not result.get("pk_error"):
+        elif force_pk and not result.get("pk_error"):
             # Table has no PK: clear key_columns so downstream knows it has NO PK.
-            # (A copybook key that failed verification is an ERROR and stays visible - see pk_error.)
+            # (A key that failed verification is an ERROR and stays visible - see pk_error. Without --force-pk the matrix is
+            # left alone, so a later --force-pk run still sees the keys.)
             lm.loc[(lm["source_company"] == co) & (lm[src_col] == src), "key_columns"] = ""
 
         status = result["status"]
@@ -789,8 +819,10 @@ def main():
                 "pk_type": result["pk_type"],
                 "pk_cols": ", ".join(result["pk_cols"]),
                 "pk_valid": "YES" if result["pk_valid"] else "NO",
-                # where the key comes from: the copybook KEY group / korg_overrides, a reported candidate only, or none
-                "pk_source": "COPYBOOK" if extracted_pk else ("CANDIDATE" if result.get("candidate_pk_cols") else "NONE"),
+                # where the key comes from: korg_overrides / the copybook KEY group (--force-pk only), a reported candidate, or none
+                "pk_source": result.get("pk_source", "NONE") if extracted_pk else ("CANDIDATE" if result.get("candidate_pk_cols") else "NONE"),
+                "blank_or_null_key_rows": result.get("pk_null_rows", 0) if is_latest == "YES" else 0,
+                "duplicate_key_rows": result.get("pk_dup_rows", 0) if is_latest == "YES" else 0,
                 "pk_error": result.get("pk_error", ""),
                 "copybook": copybook_display,
                 "schema_col": schema_col_name,
@@ -809,6 +841,9 @@ def main():
                 "pk_cols": pk_cols_str,
                 "pk_type": result["pk_type"],
                 "pk_valid": "YES" if result["pk_valid"] else "NO",
+                "pk_source": result.get("pk_source", "NONE"),
+                "blank_or_null_key_rows": result.get("pk_null_rows", 0) if is_latest == "YES" else 0,
+                "duplicate_key_rows": result.get("pk_dup_rows", 0) if is_latest == "YES" else 0,
                 "rows_checked": result["rows_total"],
                 "issues": " | ".join(i for i in result["issues"] if "PK" in i.upper() or "KEY" in i.upper()) or "OK"
             })
@@ -851,10 +886,15 @@ def main():
         "TypeIssues": type_issue_rows if type_issue_rows else [{"info": "No type issues found"}]
     })
 
+    with_override_pk = sum(1 for r in gate_rows if r["pk_source"] == "OVERRIDE")
     with_copybook_pk = sum(1 for r in gate_rows if r["pk_source"] == "COPYBOOK")
     with_candidate_pk = sum(1 for r in gate_rows if r["pk_source"] == "CANDIDATE")
-    passed = sum(1 for r in gate_rows if r["pk_source"] == "COPYBOOK" and r["pk_valid"] == "YES")
-    failed = sum(1 for r in gate_rows if r["pk_source"] == "COPYBOOK" and r["pk_valid"] == "NO")
+    passed = sum(1 for r in gate_rows if r["pk_source"] in ("COPYBOOK", "OVERRIDE") and r["pk_valid"] == "YES")
+    failed = sum(1 for r in gate_rows if r["pk_source"] in ("COPYBOOK", "OVERRIDE") and r["pk_valid"] == "NO")
+    sources = {id(v): v for v in all_results.values()}.values()          # one entry per source (the dict holds two keys each)
+    pk_sources = [v for v in sources if v.get("pk_cols") or v.get("pk_error")]
+    null_key_rows = sum(v.get("pk_null_rows", 0) for v in sources)
+    dup_key_rows = sum(v.get("pk_dup_rows", 0) for v in sources)
     with_schema_col = sum(1 for r in gate_rows if r["schema_col"] and r["schema_col"] not in ("NONE", "NO_KORG"))
 
     logger.info(f"Type Gate Complete: {len(gate_rows)} total file version(s) evaluated across {total} source table(s).")
@@ -864,11 +904,16 @@ def main():
     log_summary(logger, Path(__file__).name, [
         "STEP 3:",
         ("files profiled", len(gate_rows)),
-        ("files with pk", with_copybook_pk + with_candidate_pk),
-        ("  - candidate pk", with_candidate_pk),
+        ("primary keys", "--force-pk" if force_pk else "OFF (keyless run)"),
+        ("files with pk", with_override_pk + with_copybook_pk),            # candidates are reported, never applied
+        ("  - override pk (korg_overrides)", with_override_pk),
         ("  - copybook pk", with_copybook_pk),
+        ("  - candidate pk (not applied)", with_candidate_pk),
         ("PK passed files", passed),
-        ("PK failed files", failed),
+        ("PK failed files (key column missing in the file)", failed),
+        ("sources with pk", len(pk_sources)),
+        ("blank/NULL key rows (rejected at load)", null_key_rows),
+        ("duplicate key rows (older copies rejected at load)", dup_key_rows),
         ("files with korg col", with_schema_col),
         ("columns with type issues", len(type_issue_rows)),
     ])

@@ -189,10 +189,11 @@ def test_a_vsam_group_load_in_cluster_mode_matches_temp_mode_and_leaves_nothing(
 
 
 @pytest.mark.integration
-def test_step_06_only_loads_data_a_missing_key_is_an_error_pointing_to_step_05(pg_db):
+def test_step_06_only_loads_data_a_missing_key_is_an_error_pointing_to_step_05(pg_db, monkeypatch):
+    monkeypatch.setattr(v6, "FORCE_PK", True)
     c.run_psql("CREATE SCHEMA IF NOT EXISTS bcs; CREATE TABLE bcs.kq (a int NOT NULL, b text)")
     spec = {"route_col": None, "expected_key": ["a"], "columns_meta": [{"col_name": "a", "sql_type": "integer"}]}
-    with pytest.raises(RuntimeError, match="Step 05"):
+    with pytest.raises(RuntimeError, match="--force-pk"):
         v6.resolve_table("kq", [spec])
     assert c.run_psql("SELECT count(*) FROM pg_index WHERE indrelid = 'bcs.kq'::regclass AND indisprimary", tuples_only=True) == "0"
     c.run_psql("ALTER TABLE bcs.kq ADD CONSTRAINT pk_kq PRIMARY KEY (a)")                 # what Step 05 does

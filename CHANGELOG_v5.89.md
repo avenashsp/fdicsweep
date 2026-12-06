@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.89] - 2026-12-06
+
+Version numbers now run 5.89, 5.9, 5.91, 5.92 ... (tools that compare versions numerically read 5.9 as lower than 5.89; the package and the git history are ordered by date).
+
+### Changed - VSAM tables are keyless by default (primary keys only with `--force-pk`)
+- **Default run (no flag):** no VSAM table gets a primary key (Steps 03, 04, 05 and 07 ignore every key; Step 04 writes an empty `all_pk.sql`, Step 05 applies none). Step 06 **truncates every table and loads it again on EVERY run** - also when the file did not change (a keyless table can no longer be skipped as "unchanged"). Rows are not de-duplicated and nothing is rejected for a blank key. A table that already has a primary key in the database (created by an earlier `--force-pk` run) is still upserted, never truncated.
+- **`--force-pk`** (all VSAM steps and `vsam run-all` / `run-all`; or `VSAM_FORCE_PK=1`): every table gets its primary key and Step 06 upserts on it.
+  - Key source, in this order: the **override sheet** (`korg_overrides` of `vsam_master_overrides.xlsx`, overrides everything) -> the **copybook** KEY group -> mapping-sheet key. A table is keyless only when neither the override sheet nor the copybook names a key; a table that has a key is **never loaded keyless**.
+  - A key column that is **missing from the file** (or cannot be mapped to a file column) fails that file in Step 06 (`PK_ERROR`, reported by Step 03; nothing is loaded, the table is not touched). The other tables still load. Step 04 reports the key column that is not a table column and creates no key for it.
+  - **Blank / NULL key rows** are rejected (`load_rejects`, reason `PK_BLANK` / `PK_SENTINEL`). **Duplicate keys** inside a file: the last row loads, older copies are rejected as `DUP_IN_FILE` and counted as "duplicate keys". Duplicates no longer fail Step 03.
+  - Step 07 audits keys only in this mode (`MISSING_PK` / `MISMATCH` fail the validation); keyless tables are reported as `OK (NO_PK, keyless)`.
+
+### Added - clearer numbers in the logs, the summaries and the reports
+- Step 06 logs, per table: `Started: ... (upsert on K (key: OVERRIDE) | truncate + reload, no key; N row(s) in the table now ...)` and `table: before -> after row(s) (N removed by truncate)`; the end-of-step SUMMARY shows `primary keys` mode, unchanged rows, duplicate keys, blank/NULL key rows, tables upserted vs. truncated + reloaded, rows removed by truncate, files failed on the primary key, and a **`rows reconcile`** line (`read = inserted + updated + unchanged + duplicates + rejected` -> `OK` / `MISMATCH`).
+- `LoadSummary` report columns: `PK source`, `load strategy`, `table rows before`, `rows removed by truncate`, `table rows after`, `blank/NULL key rows rejected`, `duplicate key rows rejected (older copies)`, `PK failure` (`n/a` where a number does not apply).
+- Steps 03 / 04 / 05 / 07 summaries: primary-key mode, files / tables with and without a key, key sources (override / copybook / candidate), blank/NULL and duplicate key rows, key errors.
+- `SWEEP_VSAM_COUNT_ROWS=0` skips the exact `count(*)` of a table before its load (the before / removed numbers then show `n/a`); the default counts, which can take a while on a very large table.
+
+### Fixed
+- Step 02: a copybook key column that is not in the file no longer silently drops the whole key (the table used to load keyless); the key is kept so Step 03 reports it.
+
+### Internal
+- `force_pk_enabled()` in `vsam/common_config.py`; `sweep.py` forwards `--force-pk` to Steps 03-07 and to `vsam run-all` / `run-all` (including `--bg`).
+- Tests: the existing VSAM end-to-end tests run with `VSAM_FORCE_PK=1`; new ones cover the keyless default (no key, reload on every run, duplicates and blank keys kept), an existing key still upserting without the flag, a missing key column, NULL and duplicate keys, Step 07 key audit, and the CLI flag.
+
 ## [5.8.8] - 2026-12-05
 
 ### Added - delta mode: big keyed files load in committed batches (Oracle Step 06)

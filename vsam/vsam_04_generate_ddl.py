@@ -11,7 +11,8 @@ Generates valid PostgreSQL DDL for all VSAM target tables using:
 Every source company alike (no company is special):
   - Column types come from the copybook (standard COBOL -> PostgreSQL mapping). PIC X(n) and unsigned
     PIC 9(n) are varchar(n) (leading zeros kept); the data only widens them to the longest value. No dates / timestamps. Without a copybook every column is text (nothing is inferred).
-  - Keys come from the copybook KEY group or korg_overrides only; nothing is auto-detected.
+  - Keys come from korg_overrides (first) or the copybook KEY group only; nothing is auto-detected - and they are applied ONLY
+    with --force-pk. Without it no table gets a primary key (every run truncates the table and loads it again).
 
 Generates inside outputs/vsam/gen_ddl/:
   - outputs/vsam/gen_ddl/<schema>.sql      (CREATE SCHEMA + CREATE TABLE)
@@ -43,6 +44,7 @@ from sweep_common import (
     norm_col,
 )
 from vsam.common_colmap import effective_columns_meta
+from vsam.common_config import force_pk_enabled
 from vsam.vsam_common import get_all_active_schemas, get_korg_override_pkey, load_csv_safe, load_master_copybook_info, OUT
 
 logger = get_logger("vsam_04_generate_ddl", "vsam_04_generate_ddl")
@@ -140,11 +142,17 @@ def main():
     parser = argparse.ArgumentParser(description="Step 04: Generate PostgreSQL DDL for VSAM tables.")
     parser.add_argument("--execute", action="store_true", help="Apply pre-load DDL to PostgreSQL immediately")
     parser.add_argument("--company", help="Comma-separated company filter")
+    parser.add_argument("--force-pk", action="store_true",
+                        help="Generate a primary key for every table that has one (korg_overrides entry, else copybook key). "
+                             "Default: no keys. Env VSAM_FORCE_PK=1")
     parser.add_argument("--bg", action="store_true", help="Run in background")
     args = parser.parse_args()
+    force_pk = force_pk_enabled(args.force_pk)
 
     logger.info("=" * 75)
     logger.info("SWEEP VSAM MIGRATION - STEP 04: TARGET DDL GENERATION")
+    logger.info("Primary keys: " + ("--force-pk (korg_overrides key, else copybook key)" if force_pk
+                                    else "OFF - no table gets a key (every run truncates and reloads); use --force-pk to apply keys"))
     logger.info("=" * 75)
 
     # Load Step 02 load matrix
@@ -193,6 +201,7 @@ def main():
     per_schema_pre = {}   # schema -> [pre_sql, ...]
     per_schema_post = {}  # schema -> [post_sql, ...]
     report = []
+    pk_errors = []        # --force-pk: a key column that is not a column of its table
 
     for r in targets.itertuples():
         schema = r.target_schema
@@ -226,12 +235,16 @@ def main():
         cb_display = cb_name_raw if (cb_name_raw and cb_name_raw.upper() != "NO_COPYBOOK") else "NO_COPYBOOK"
         sc_display = schema_col if (schema_col and schema_col.upper() != "NO_KORG") else "NO_KORG"
 
-        # Fallback to the Step 03 profile (copybook key) or korg_overrides if key_cols was blank
-        if not key_cols and tg.get("pk_cols"):
-            key_cols = [norm_col(c) for c in tg["pk_cols"] if c]
-        if not key_cols:
-            first_fn = src_rows["s3_filename"].iloc[0] if "s3_filename" in src_rows.columns else ""
-            key_cols = get_korg_override_pkey(co, src, first_fn)
+        # Keys exist only with --force-pk. The load matrix holds the Step 02 key (korg_overrides first, else copybook); fall
+        # back to the Step 03 profile or the override sheet if it was blank.
+        if not force_pk:
+            key_cols = []
+        else:
+            if not key_cols and tg.get("pk_cols"):
+                key_cols = [norm_col(c) for c in tg["pk_cols"] if c]
+            if not key_cols:
+                first_fn = src_rows["s3_filename"].iloc[0] if "s3_filename" in src_rows.columns else ""
+                key_cols = get_korg_override_pkey(co, src, first_fn)
 
         if columns_meta:
             # Step 02 column map: columns named per --tbl-col, datatype from the mapped copybook column.
@@ -267,7 +280,13 @@ def main():
                 c_eff["sql_type"] = type_overrides[cn]
             effective_cols.append(c_eff)
 
-        pre_sql, post_sql = build_table_ddl(schema, table, effective_cols, key_cols)
+        table_cols = {norm_col(c.get("col_name", "")) for c in effective_cols if c.get("is_filler") != "YES"}
+        missing_pk = [k for k in key_cols if k not in table_cols]
+        if missing_pk:
+            pk_errors.append(f"{schema}.{table}")
+            logger.error(f"[{table}] primary key column(s) {', '.join(missing_pk)} are not columns of the table: the key cannot be created "
+                         f"(fix the override sheet / column map, then re-run Steps 04-05)")
+        pre_sql, post_sql = build_table_ddl(schema, table, effective_cols, [] if missing_pk else key_cols)
         per_schema_pre.setdefault(schema, []).append(pre_sql)
         if post_sql:
             per_schema_post.setdefault(schema, []).append(post_sql)
@@ -276,7 +295,7 @@ def main():
         # (Ensures cross-company active schema records e.g. 110 in FDIC file have destination table ready)
         for act_s in get_all_active_schemas():
             act_tables = per_schema_pre.setdefault(act_s, [])
-            act_pre_sql, act_post_sql = build_table_ddl(act_s, table, effective_cols, key_cols)
+            act_pre_sql, act_post_sql = build_table_ddl(act_s, table, effective_cols, [] if missing_pk else key_cols)
             if act_pre_sql not in act_tables:
                 act_tables.append(act_pre_sql)
                 if act_post_sql:
@@ -284,7 +303,7 @@ def main():
 
         data_cols = [c for c in effective_cols if c.get("is_filler") != "YES"]
         pk_desc = f"pk={','.join(key_cols)}" if key_cols else "NO_PK"
-        status_desc = "DDL_OK" if key_cols else "DDL_OK (NO_PK)"
+        status_desc = ("PK_ERROR" if missing_pk else "DDL_OK") if key_cols else "DDL_OK (NO_PK)"
         report.append({
             "schema": schema, "table": table, "status": status_desc,
             "columns_count": len(data_cols),
@@ -318,9 +337,13 @@ def main():
                            "schema_col": "", "detail": f"No copybook columns for {item.get('copybook_display')}"})
             continue
         cols = [{"col_name": f["col_name"], "field_name": f.get("field_name", ""), "sql_type": f["sql_type"], "is_filler": "NO"} for f in fields]
-        key_cols = [f["col_name"] for f in fields if f.get("is_key") == "YES"] or get_korg_override_pkey("", item.get("filename", ""), "")
+        if force_pk:                 # the override sheet wins over the copybook key
+            key_cols = get_korg_override_pkey("", item.get("filename", ""), "") or [f["col_name"] for f in fields if f.get("is_key") == "YES"]
+        else:
+            key_cols = []
         if key_cols and not all(k in {c["col_name"] for c in cols} for k in key_cols):
-            logger.warning(f"[{table}] key column(s) {', '.join(key_cols)} are not copybook columns: table generated without a key")
+            pk_errors.append(f"{only_schema or 'ALL'}.{table}")
+            logger.error(f"[{table}] key column(s) {', '.join(key_cols)} are not copybook columns: the key cannot be created, table generated without it")
             key_cols = []
         schemas_for = [only_schema] if only_schema else active_schemas
         for sch in schemas_for:
@@ -360,7 +383,8 @@ def main():
         all_post_file.write_text("\n".join(all_post_sql), encoding="utf-8")
         (VSAM_GEN_DDL_DIR / "vsam_04_all_pk.sql").write_text("\n".join(all_post_sql), encoding="utf-8")
     else:
-        empty_note = "-- Mode DATA / No PKs: Primary key constraints bypassed for raw truncate-and-load ingestion.\n"
+        empty_note = ("-- No primary keys: " + ("no table has a key in the override sheet / copybook.\n" if force_pk else
+                      "run without --force-pk (every run truncates the table and loads it again).\n"))
         all_post_file.write_text(empty_note, encoding="utf-8")
         (VSAM_GEN_DDL_DIR / "vsam_04_all_pk.sql").write_text(empty_note, encoding="utf-8")
 
@@ -392,10 +416,15 @@ def main():
     gen_pks = {m for v in per_schema_post.values() for st in v for m in re.findall(r'ALTER TABLE\s+"([^"]+)"\."([^"]+)"', st)}
     log_summary(logger, Path(__file__).name, [
         "STEP 4:",
+        ("primary keys", "--force-pk" if force_pk else "OFF (keyless run)"),
         ("schemas generated", len({sch for sch, _ in gen_tables})),
         ("tables generated", len(gen_tables)),
+        ("  - with pk (upsert on load)", len(gen_pks)),
+        ("  - without pk (truncate + reload on every run)", len(gen_tables) - len(gen_pks)),
         ("pk generated", len(gen_pks)),
+        ("pk errors (key column not in the table)", len(set(pk_errors))),
     ])
+    return True        # a missing key column is reported above and fails that file in Step 06; it does not block every other table
 
 
 if __name__ == "__main__":

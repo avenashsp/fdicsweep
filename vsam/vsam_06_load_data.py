@@ -6,9 +6,11 @@ vsam/vsam_06_load_data.py - Step 06: Schema-Segregated S3 Streaming & Upsert
 Streams VSAM flat files from S3 into PostgreSQL with the SAME workflow as the Oracle track: temp staging tables,
 bulk \\copy, set-based validation in SQL, one transaction per file (see vsam/vsam_06_pipeline.py).
 
-  1. Keys: only a primary key from the copybook KEY group (every key column reliably mapped) or from
-     korg_overrides is used - never a guessed one. Step 05 applies it; this step only loads data (a table that lacks
-     its key is an ERROR). A table without a known key is loaded keyless and REPLACED by each new snapshot.
+  1. Keys: NONE by default - every table is loaded keyless and REPLACED (truncate + reload) by each run. With --force-pk
+     a table with a key (korg_overrides first, else the copybook KEY group; never a guessed one) is UPSERTED: Step 05
+     applies the key, this step only loads data (a table that lacks its key is an ERROR, a key column that is not in
+     the file fails the file - a table is never loaded without a key that exists). Only a table that HAS a key in the
+     database is upserted; one without a key is truncated and reloaded.
   2. Latest file version per (company, source file) only; VSAM files are full snapshots.
   3. Schema routing: the korg column's last 3 digits select the active schema, anything else goes to `bcs`.
   4. Bad rows are rejected (BAD_VALUE, NOT_NULL, PK_BLANK, PK_SENTINEL, ALL_NULL) and listed in
@@ -16,7 +18,7 @@ bulk \\copy, set-based validation in SQL, one transaction per file (see vsam/vsa
      --max-rejects N is given (then a file with N rejects fails and rolls back).
   5. A file is loaded again only when its S3 LastModified, ETag or size changed (or with --reload).
   6. Keyed tables are upserted (only rows that differ are updated); rows missing from a newer snapshot are
-     never deleted.
+     never deleted. Keyless tables are truncated and loaded again on EVERY run (also when their files did not change).
 
 Generates:
   - outputs/vsam/vsam_06_load_log_<run_id>.csv
@@ -67,7 +69,7 @@ from sweep_platform import atomic_write_json
 from sweep_s3meta import classify_loaded, head_many, make_meta, meta_from_row
 from sweep_streaming import stream_program_literal
 from vsam.common_colmap import effective_columns_meta, header_to_table_map
-from vsam.common_config import PG_ENCODING
+from vsam.common_config import PG_ENCODING, force_pk_enabled
 from vsam.common_files import first_row, has_trailing_delim, pg_delim, pg_quote
 from vsam.common_mapping import get_active_schemas_map, get_all_active_schemas, get_korg_override_pkey
 from vsam.vsam_06_pipeline import build_unit_script, parse_counts
@@ -93,6 +95,11 @@ PSQL_LOAD_OPTIONS = "-c synchronous_commit=off -c statement_timeout=0 -c lock_ti
 # rows needs --force-truncate.
 FORCE_TRUNCATE = False
 PARTIAL_RUN = False
+FORCE_PK = False          # --force-pk / VSAM_FORCE_PK=1: tables get the key of the override sheet / copybook (default: no keys)
+
+
+def pk_mode_enabled():
+    return FORCE_PK or force_pk_enabled()
 
 
 def _flush_active_streams():
@@ -186,7 +193,12 @@ def newer_snapshot_loaded(table, source_key, version):
 # Per-file preparation (columns, key, routing)
 # -----------------------------------------------------------------------------
 def expected_key(task, tg):
-    """Primary key of the source: copybook KEY group (Step 02) or korg_overrides - never guessed."""
+    """
+    Primary key the source must be loaded with: only with --force-pk - the Step 02 key (korg_overrides first, else the copybook
+    KEY group), else the Step 03 profile, else korg_overrides. Never guessed. Without --force-pk: none.
+    """
+    if not pk_mode_enabled():
+        return []
     raw = str(task.get("key_columns", "") or "")
     key = [norm_col(c.strip()) for c in re.split(r"[,;+]", raw) if c.strip()]
     if not key:
@@ -255,7 +267,8 @@ def prepare_file(task, tg_prof, cb_meta, index, worker_id, snapshot_msg=""):
         "delim_sql": pg_delim(delim_for(full_path)), "quote_sql": pg_quote(full_path),
         "size_bytes": int(size_mb * 1024 * 1024), "size_mb": size_mb, "worker_id": worker_id,
         "snapshot_msg": snapshot_msg or f"source={source_key};snapshot={task.get('version_date', '')}",
-        "expected_key": tg_key, "pk_error": tg.get("pk_error", ""), "s3_meta": None, "has_schema_col": has_schema_col,
+        "expected_key": tg_key, "pk_error": tg.get("pk_error", "") if pk_mode_enabled() else "", "s3_meta": None,
+        "has_schema_col": has_schema_col,
     }
 
 
@@ -283,6 +296,24 @@ def table_has_rows(schema, table):
     return bool(query_db_rows(f"SELECT 1 FROM {q(schema)}.{q(table)} LIMIT 1"))
 
 
+def count_table_rows(schema, table):
+    """Exact row count of schema.table, or None when counting is off (SWEEP_VSAM_COUNT_ROWS=0) or fails."""
+    if str(os.getenv("SWEEP_VSAM_COUNT_ROWS", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return None
+    try:
+        return int(query_db_rows(f"SELECT count(*) FROM {q(schema)}.{q(table)}")[0])
+    except (RuntimeError, ValueError, IndexError):
+        return None
+
+
+def describe_unit(specs, arbiter):
+    """(load strategy, where the key comes from) of a unit, for the log and the reports."""
+    if not arbiter:
+        return "truncate + reload", "none"
+    src = next((str(s["tg"].get("pk_source", "")).lower() for s in specs if str(s["tg"].get("pk_source", "")).upper() not in ("", "NONE")), "")
+    return "upsert", src or "existing key in the table"
+
+
 def resolve_table(table, specs):
     """
     Returns {dests, cols, arbiter ([] = keyless), has_data}. Step 06 only loads data: the primary key was applied by
@@ -304,8 +335,8 @@ def resolve_table(table, specs):
         d_pk = live_pk(d, table)
         if expected and not d_pk:
             if d not in created:
-                raise RuntimeError(f"Primary key ({', '.join(expected)}) is not applied on {d}.{table}: run Step 05 (apply-ddl) "
-                                   f"first - Step 06 only loads data.")
+                raise RuntimeError(f"Primary key ({', '.join(expected)}) is not applied on {d}.{table}: run Steps 04-05 with --force-pk "
+                                   f"(gen-ddl, apply-ddl) first - with --force-pk a table is never loaded without its key.")
             try:
                 run_psql(f"ALTER TABLE {q(d)}.{q(table)} {pk_sql};")
             except RuntimeError as e:
@@ -357,6 +388,7 @@ def _file_result(spec, status, seconds, error, info, counts, summary, rows, work
         loaded_by, inserted, updated, unchanged = {}, 0, 0, 0
     reasons, details = _reject_totals(rows, summary, fi)
     reasons_dups = reasons.pop("DUP_IN_FILE", 0)
+    blank_keys = reasons.get("PK_BLANK", 0) + reasons.get("PK_SENTINEL", 0)
     reasons_txt = ", ".join(f"{k} = {v}" for k, v in sorted(reasons.items()))
     bcs_loaded = loaded_by.get("bcs", 0)
     if mapped_set == {"bcs"}:
@@ -398,6 +430,11 @@ def _file_result(spec, status, seconds, error, info, counts, summary, rows, work
         "rows_inserted": inserted, "rows_updated": updated, "rows_unchanged": unchanged,
         "rows_rejected": c["rejected"], "duplicates_dropped": c["dup"], "reject_reasons": reasons_txt,
         "has_pk": "YES" if keyed else "NO", "pk_cols": ", ".join(info["arbiter"]) if keyed else "NONE",
+        "pk_source": (info or {}).get("pk_source", ""), "load_strategy": (info or {}).get("strategy", ""),
+        "rows_before": (info or {}).get("rows_before"), "rows_removed_truncate": 0,
+        "rows_after": (info or {}).get("rows_before") if status != "SUCCESS" else None,       # a failed unit rolled back: the table is unchanged
+        "rows_blank_key": blank_keys, "rows_dup_key": reasons_dups, "unit_lead": True,
+        "pk_failure": str(error) if (status != "SUCCESS" and "primary key" in str(error).lower()) else "",
         "skipped_reasons_summary": summary_txt, "skipped_records": skipped, "reject_summary_rows": [
             {"filename": spec["name"], "target_table": spec["table"], "reason": k, "detail": details.get(k, ""),
              "rows": v, "file_status": status} for k, v in sorted(reasons.items())] + (
@@ -418,7 +455,10 @@ def _mapped_set(spec):
 
 
 def _failed_results(specs, error, seconds, worker_id, info=None):
-    return [_file_result(s, "FAILED", seconds, error, info, {}, [], [], worker_id, _mapped_set(s)) for s in specs]
+    out = [_file_result(s, "FAILED", seconds, error, info, {}, [], [], worker_id, _mapped_set(s)) for s in specs]
+    for k, r in enumerate(out):
+        r["unit_lead"] = k == 0
+    return out
 
 
 def persist_failed_rejects(specs, table, rows):
@@ -449,6 +489,10 @@ def run_unit(table, specs, worker_id, run, tg_prof):
         if bad:
             raise RuntimeError(bad[0]["pk_error"])
         info = resolve_table(table, specs)
+        info["strategy"], info["pk_source"] = describe_unit(specs, info["arbiter"])
+        before = {d: count_table_rows(d, table) for d in info["dests"]}
+        info["rows_before_by_dest"] = before
+        info["rows_before"] = None if any(v is None for v in before.values()) else sum(before.values())
         if not info["arbiter"] and info["has_data"] and PARTIAL_RUN and not FORCE_TRUNCATE:
             raise RuntimeError(
                 f"{table} already contains rows and has no primary key; this partial run (--company/--tables/--limit-files) "
@@ -471,8 +515,10 @@ def run_unit(table, specs, worker_id, run, tg_prof):
         unit = {"table": table, "files": specs, "dests": info["dests"], "cols": info["cols"], "arbiter": info["arbiter"],
                 "route": route, "max_rejects": run["max_rejects"], "replica": run["replica"], "encoding": PG_ENCODING,
                 "names": stage_names}
-        logger.info(f"[Worker {worker_id}] Started: {names} -> {table} ({'upsert on ' + ', '.join(info['arbiter']) if info['arbiter'] else 'snapshot replace, no key'}; "
-                    f"staging: {stage_mode} because {stage_why})")
+        before_txt = f"{info['rows_before']:,}" if info["rows_before"] is not None else "n/a"
+        logger.info(f"[Worker {worker_id}] Started: {names} -> {table} ("
+                    f"{'upsert on ' + ', '.join(info['arbiter']) + ' (key: ' + info['pk_source'] + ')' if info['arbiter'] else 'truncate + reload, no key'}; "
+                    f"{before_txt} row(s) in the table now; staging: {stage_mode} because {stage_why})")
         unit_sql = build_unit_script(unit)
         res = run_load_with_retries(lambda: run_psql_script(unit_sql, options=PSQL_LOAD_OPTIONS, stall_after=stall_seconds(),
                                                             on_stall=lambda idle: log_stall(logger, f"[Worker {worker_id}] {names}", idle)),
@@ -495,11 +541,39 @@ def run_unit(table, specs, worker_id, run, tg_prof):
         except RuntimeError as e:
             logger.warning(f"Could not record load seconds: {e}")
         results = [_file_result(s, "SUCCESS", round(sec / len(specs), 2), "", info, counts, summary, rows, worker_id, _mapped_set(s)) for s in specs]
+        # table-level numbers of the unit (the same on every file of the unit; `unit_lead` marks the one that is counted in totals)
+        loaded_by_dest = defaultdict(int)
+        for r in results:
+            for d, n in r["schema_counts"].items():
+                loaded_by_dest[d] += n
+        inserted_total = sum(r["rows_inserted"] for r in results)
+        bd = info["rows_before_by_dest"]
+        if any(v is None for v in bd.values()):
+            removed = None
+        elif info["arbiter"]:
+            removed = 0                       # upsert: nothing is removed
+        else:
+            removed = sum(bd[d] for d in bd if loaded_by_dest.get(d, 0) > 0)       # truncate: a destination that receives rows is emptied
+        after = None if (info["rows_before"] is None or removed is None) else (
+            info["rows_before"] + inserted_total if info["arbiter"] else info["rows_before"] - removed + sum(loaded_by_dest.values()))
+        for k, r in enumerate(results):
+            r["unit_lead"] = k == 0
+            r["rows_removed_truncate"] = removed
+            r["rows_after"] = after
         for r in results:
             r["staging"] = stage_mode
             if r["rows_rejected"]:
                 logger.warning(f"[Worker {worker_id}] {r['filename']}: {r['rows_rejected']} row(s) rejected [{r['reject_reasons']}] "
                                f"(see sweep_ctl.load_rejects / the report)")
+        lead = results[0]
+        logger.info(f"[Worker {worker_id}] {table}: {lead['load_strategy']}"
+                    + (f" on {lead['pk_cols']} ({lead['pk_source']})" if info["arbiter"] else "")
+                    + f" - read {sum(r['total_records'] for r in results):,}, inserted {sum(r['rows_inserted'] for r in results):,}, "
+                      f"updated {sum(r['rows_updated'] for r in results):,}, unchanged {sum(r['rows_unchanged'] for r in results):,}, "
+                      f"duplicate keys {sum(r['rows_dup_key'] for r in results):,}, rejected {sum(r['rows_rejected'] for r in results):,}"
+                    + (f"; table: {lead['rows_before']:,} -> {lead['rows_after']:,} row(s)"
+                       + (f" ({lead['rows_removed_truncate']:,} removed by truncate)" if not info["arbiter"] and lead["rows_removed_truncate"] is not None else "")
+                       if lead["rows_before"] is not None and lead["rows_after"] is not None else ""))
         return results
     except Exception as e:  # noqa: BLE001 - worker boundary: report any failure for this unit, never kill the pool
         sec = round(time.time() - t0, 2)
@@ -577,6 +651,10 @@ def build_schema_breakdown(results):
 
     return schema_breakdown_rows
 
+def _num(v):
+    return "n/a" if v is None else v
+
+
 def build_load_summary(results):
     """Flattens per-file load results into the LoadSummary rows."""
     rows = []
@@ -604,6 +682,14 @@ def build_load_summary(results):
             "load %": r.get("load_pct", "0%"),
             "has PK?": r.get("has_pk", "NO"),
             "PK columns": r.get("pk_cols", "NONE"),
+            "PK source": r.get("pk_source", "") or "none",
+            "load strategy": r.get("load_strategy", ""),
+            "table rows before": _num(r.get("rows_before")),
+            "rows removed by truncate": _num(r.get("rows_removed_truncate")),
+            "table rows after": _num(r.get("rows_after")),
+            "blank/NULL key rows rejected": r.get("rows_blank_key", 0),
+            "duplicate key rows rejected (older copies)": r.get("rows_dup_key", 0),
+            "PK failure": r.get("pk_failure", ""),
             "skipped/failed reason": reason,
             "duration": round(float(r.get("seconds", 0) or 0), 2),
             "status": r.get("status", "SUCCESS"),
@@ -635,8 +721,8 @@ def build_reject_sheets(results):
 def classify_tasks(tasks, tg_prof, reload, heads_live):
     """
     Splits tasks into those to load and those to skip. A file is skipped only when load_log holds SUCCESS rows
-    whose S3 LastModified / ETag / size equal what S3 reports now. A table WITHOUT a key is replaced as a whole, so
-    when any of its files changed ALL of its files are loaded together; keyed tables load only the changed files.
+    whose S3 LastModified / ETag / size equal what S3 reports now. A table WITHOUT a key is truncated and loaded again
+    by EVERY run (all of its files together, changed or not); keyed tables load only the changed files.
     """
     stored = {} if reload else get_loaded_log()
     by_table = defaultdict(list)
@@ -654,11 +740,13 @@ def classify_tasks(tasks, tg_prof, reload, heads_live):
                 logger.info(f"Reloading {t.get('s3_filename') or t['full_path']}: {verdict[t['full_path']][1]}")
         keyed = table_is_keyed(table, group, tg_prof)
         any_load = any(v[0] != "skip" for v in verdict.values())
+        if not keyed and not any_load and not reload:
+            logger.info(f"{table}: no primary key - truncated and loaded again on every run (its files did not change)")
         for t in group:
             if keyed:
                 (pending if verdict[t["full_path"]][0] != "skip" else skipped).append(t)
             else:
-                (pending if any_load else skipped).append(t)
+                pending.append(t)           # a keyless table is replaced by every run
     return pending, skipped
 
 
@@ -672,6 +760,10 @@ def main():
                         help="Tables without a primary key are replaced by the new snapshot automatically in a full run. "
                              "In a PARTIAL run (--company/--tables/--limit-files) replacing a table that already has rows "
                              "needs this flag, because other source files of the table may be missing.")
+    parser.add_argument("--force-pk", action="store_true",
+                        help="Load every table WITH its primary key (korg_overrides entry, else copybook key) and upsert on it; a key column "
+                             "missing from the file fails the file and a table is never loaded without a key that exists. "
+                             "Default: no keys - every run truncates each table and loads it again. Env VSAM_FORCE_PK=1")
     parser.add_argument("--reload", action="store_true", help="Load files again even when their S3 LastModified/ETag/size are unchanged")
     parser.add_argument("--max-rejects", type=int, default=DEFAULT_MAX_REJECTS,
                         help=f"Fail (and roll back) a file when this many rows are rejected (default {DEFAULT_MAX_REJECTS} = never; only technical errors fail a file)")
@@ -690,7 +782,8 @@ def main():
         staging, staging_min_mb = staging_settings(args.staging, args.staging_min_mb)      # flag > SWEEP_STAGING* env > default
     except ValueError as e:
         parser.error(str(e))
-    global FORCE_TRUNCATE, PARTIAL_RUN
+    global FORCE_TRUNCATE, PARTIAL_RUN, FORCE_PK
+    FORCE_PK = force_pk_enabled(args.force_pk)
     FORCE_TRUNCATE = args.force_truncate
     PARTIAL_RUN = bool(args.company or args.tables or args.limit_files)
 
@@ -698,8 +791,11 @@ def main():
     logger.info("=" * 75)
     logger.info(f"SWEEP VSAM MIGRATION - STEP 06: S3 STREAMING INGESTION (Run: {run_id})")
     logger.info(f"Workers: {args.workers}")
+    logger.info("Primary keys: " + ("--force-pk - tables with a key (override sheet, else copybook) are upserted on it; a table is never loaded "
+                                    "without a key that exists; tables with no key anywhere are truncated and reloaded"
+                                    if FORCE_PK else "OFF - no table has a key: every run truncates each table and loads it again (use --force-pk for upserts)"))
     logger.info("Strategy: staged load, one transaction per file (keyed tables: upsert of changed rows; "
-                "tables without a key: all their files replace the table together)")
+                "tables without a key: all their files replace the table together, on every run)")
     logger.info("Version Filter: LATEST FILE VERSION per (company, source file); VSAM files are full snapshots")
     logger.info(("A file fails when " + str(args.max_rejects) + " rows are rejected") if args.max_rejects
                 else "Rejected rows never fail a file (only technical errors roll it back)")
@@ -872,8 +968,17 @@ def main():
     total_loaded_rows = sum(r.get("records_loaded", r.get("rows_loaded", 0)) for r in results)
     total_rejected = sum(r.get("rows_rejected", 0) for r in results)
     total_dups = sum(r.get("duplicates_dropped", 0) for r in results)
+    leads = [r for r in results if r.get("unit_lead", True) and r.get("status") == "SUCCESS" and r.get("load_strategy")]
+    tables_upserted = len({r["table"] for r in leads if r["load_strategy"] == "upsert"})
+    tables_replaced = len({r["table"] for r in leads if r["load_strategy"] != "upsert"})
+    rows_removed = sum(r["rows_removed_truncate"] or 0 for r in leads)
+    pk_failed_files = sum(1 for r in results if r.get("pk_failure"))
+    total_blank_keys = sum(r.get("rows_blank_key", 0) for r in results)
     run_overview_rows = [{
-        "run_id": run_id, "total_tasks": len(tasks), "success": success_count, "failed": failed_count,
+        "run_id": run_id, "primary_keys": "--force-pk" if FORCE_PK else "OFF (keyless run)",
+        "tables_upserted": tables_upserted, "tables_truncated_and_reloaded": tables_replaced, "rows_removed_by_truncate": rows_removed,
+        "files_failed_on_primary_key": pk_failed_files, "blank_or_null_key_rows_rejected": total_blank_keys,
+        "total_tasks": len(tasks), "success": success_count, "failed": failed_count,
         "skipped_unchanged": skipped, "skipped_older_snapshot": skipped_stale, "total_rows_loaded": total_loaded_rows,
         "total_rows_rejected": total_rejected, "duplicate_rows_dropped": total_dups,
         "reject_limit_per_file": args.max_rejects if args.max_rejects else "none", "workers": max_workers,
@@ -894,6 +999,7 @@ def main():
     rows_read = sum(r.get("total_records", 0) for r in results if r["status"] == "SUCCESS")
     log_summary(logger, Path(__file__).name, [
         "STEP 6:",
+        ("primary keys", "--force-pk" if FORCE_PK else "OFF (keyless run)"),
         ("total s3 files", success_count + failed_count + n_skipped),
         ("  - loaded", success_count),
         ("  - failed", failed_count),
@@ -902,7 +1008,18 @@ def main():
         ("  - inserted", total_inserted),
         ("  - updated", total_updated),
         ("  - skipped", rows_skipped),
+        ("      unchanged (identical rows)", total_unchanged),
+        ("      duplicate keys (older copies)", total_dups),
         ("  - rejected", total_rejected),
+        ("      blank/NULL key rows", total_blank_keys),
+        ("rows reconcile (read = inserted + updated + unchanged + duplicates + rejected)",
+         "OK" if rows_read == total_inserted + total_updated + total_unchanged + total_dups + total_rejected
+         else f"MISMATCH ({rows_read - (total_inserted + total_updated + total_unchanged + total_dups + total_rejected):+,})"),
+        ("tables loaded", tables_upserted + tables_replaced),
+        ("  - upserted (has pk)", tables_upserted),
+        ("  - truncated + reloaded (no pk)", tables_replaced),
+        ("rows removed by truncate", rows_removed),
+        ("files failed on the primary key", pk_failed_files),
         ("files staged on the cluster volume", sum(1 for r in results if r.get("staging") == "cluster")),
     ])
     return failed_count == 0

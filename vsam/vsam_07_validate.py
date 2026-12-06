@@ -29,6 +29,7 @@ from sweep_common import (
     get_logger, get_timestamp, get_db_name, generate_excel_report, run_psql, query_db_rows, q
 )
 from vsam.common_colmap import effective_columns_meta
+from vsam.common_config import force_pk_enabled
 from vsam.vsam_common import OUT, load_csv_safe, read_json
 
 logger = get_logger("vsam_07_validate", "vsam_07_validate")
@@ -70,8 +71,12 @@ def main():
     parser.add_argument("--exact-counts", action="store_true", help="Perform exact count(*) queries on target tables")
     parser.add_argument("--tables", help="Comma-separated tables to validate")
     parser.add_argument("--schema", help="Validate only this schema")
+    parser.add_argument("--force-pk", action="store_true",
+                        help="Expect the primary keys of the override sheet / copybook on every table that has one (a missing key is a "
+                             "PK issue). Default: no keys are expected. Env VSAM_FORCE_PK=1")
     parser.add_argument("--bg", action="store_true", help="Run in background")
     args = parser.parse_args()
+    force_pk = force_pk_enabled(args.force_pk)
 
     logger.info("=" * 75)
     logger.info("SWEEP VSAM MIGRATION - STEP 08: VALIDATION & PARITY AUDIT")
@@ -254,7 +259,7 @@ def main():
         key_cols_raw = src_rows["key_columns"].iloc[0] if not src_rows.empty and "key_columns" in src_rows.columns else ""
         if not key_cols_raw and tg_entry.get("pk_cols"):
             key_cols_raw = ", ".join(tg_entry["pk_cols"])
-        expected_pk = [c.strip() for c in re.split(r"[,;+]", key_cols_raw) if c.strip()] if key_cols_raw else []
+        expected_pk = [c.strip() for c in re.split(r"[,;+]", key_cols_raw) if c.strip()] if (key_cols_raw and force_pk) else []
 
         # Column presence audit
         for c in expected_cols:
@@ -310,8 +315,10 @@ def main():
                 pk_status = "OK" if pk_match else "MISMATCH"
             else:
                 pk_status = "ACTIVE_PK"
+        elif expected_pk:
+            pk_status = "MISSING_PK"             # --force-pk: the table should have this key
         else:
-            pk_status = "TABLE_UNCONSTRAINED (NO_PK)"
+            pk_status = "OK (NO_PK, keyless)"        # no key expected and none in the table: loaded by truncate + reload
 
         pk_audit_rows.append({
             "schema": schema, "table": table,
@@ -339,7 +346,7 @@ def main():
 
     missing_cols = sum(1 for r in col_audit_rows if r["status"] != "OK")
     type_mismatches = sum(1 for r in type_audit_rows if r["match"] != "OK")
-    pk_issues = sum(1 for r in pk_audit_rows if r["match"] != "OK")
+    pk_issues = sum(1 for r in pk_audit_rows if r["match"] in ("MISSING_PK", "MISMATCH"))
     not_loaded = sum(1 for r in recon if r["load_status"] == "NOT_LOADED")
 
     log_summary(logger, Path(__file__).name, [
@@ -349,11 +356,14 @@ def main():
         ('columns checked', len(col_audit_rows)),
         ('missing columns', missing_cols),
         ('type mismatches', type_mismatches),
-        ('PK issues', pk_issues),
+        ('primary keys', '--force-pk' if force_pk else 'OFF (keyless run)'),
+        ('tables with a pk in the database', sum(1 for r in pk_audit_rows if r["actual_pk_in_db"] != "NONE")),
+        ('tables without a pk (truncate + reload)', sum(1 for r in pk_audit_rows if r["actual_pk_in_db"] == "NONE")),
+        ('PK issues (missing / different key)', pk_issues),
     ])
 
-    # Parity verdict: every mapped file loaded, no missing columns, no type mismatches.
-    return not_loaded == 0 and missing_cols == 0 and type_mismatches == 0
+    # Parity verdict: every mapped file loaded, no missing columns, no type mismatches (and, with --force-pk, no missing key).
+    return not_loaded == 0 and missing_cols == 0 and type_mismatches == 0 and not (force_pk and pk_issues)
 
 
 if __name__ == "__main__":

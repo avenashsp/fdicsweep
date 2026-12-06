@@ -612,10 +612,12 @@ def main():
             col_review = sum(1 for e in col_entries if e["status"] == "REVIEW")
             col_unmapped = sum(1 for e in col_entries if e["status"] == "UNMAPPED")
 
-            # Determine key columns using hierarchy (a key is only applied when it comes from a trusted source):
-            # 1. Copybook keys            (translated to table columns; every key column must be ACCEPTED)
-            # 2. korg_overrides sheet / mapping sheet (typed by a person)
-            # 3. Auto-discovery from data -> reported as CANDIDATE only, NEVER applied as a primary key
+            # Determine key columns using hierarchy (a key is only applied when it comes from a trusted source, and only
+            # with --force-pk - Steps 03, 04 and 06 ignore these keys without it):
+            # 1. korg_overrides sheet (typed by a person) - overrides everything
+            # 2. Copybook keys            (translated to table columns; every key column must be ACCEPTED)
+            # 3. mapping sheet key column
+            # 4. Auto-discovery from data -> reported as CANDIDATE only, NEVER applied as a primary key
             if cm_key in keys_cache:
                 final_keys, key_source, candidate_keys, key_issues = keys_cache[cm_key]
             else:
@@ -625,11 +627,15 @@ def main():
                 korg_keys = [norm_col(c.strip()) for c in re.split(r"[,;+]", korg_key_raw) if c.strip()] if korg_key_raw else []
                 key_issues, candidate_keys = [], []
 
-                if cb_keys and cb_found:
+                if override_keys:
+                    final_keys, key_source = resolve_user_keys(override_keys, col_entries, tbl_col), "OVERRIDE"
+                elif cb_keys and cb_found:
                     final_keys, key_issues = translate_key_columns(cb_keys, col_entries, tbl_col)
                     key_source = "COPYBOOK" if final_keys else "COPYBOOK_UNMAPPED"
-                elif override_keys:
-                    final_keys, key_source = resolve_user_keys(override_keys, col_entries, tbl_col), "OVERRIDE"
+                    if not final_keys:
+                        # a copybook key column that is not in the file stays a key (copybook names): Step 03 reports it as a PK
+                        # error under --force-pk (a table with a key is never loaded keyless); without the flag keys are ignored
+                        final_keys = [norm_col(k) for k in cb_keys]
                 elif korg_keys and cb_found:     # without a copybook the korg column is only a schema discriminator
                     final_keys, key_source = resolve_user_keys(korg_keys, col_entries, tbl_col), "KORG_SHEET"
                 else:

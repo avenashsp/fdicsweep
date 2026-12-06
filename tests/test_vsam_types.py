@@ -47,7 +47,7 @@ def test_agiletic_is_treated_like_every_other_company(tmp_path):
     f.write_text("acct,open_dt,note\n1,1240101,hello\n2,1240102,hi\n")
     cols = [meta("acct", "numeric(5,0)"), meta("open_dt", "varchar(7)"), meta("note", "varchar(3)")]
     res = profile_source("AGILETIC|THING", [{"full_path": str(f), "s3_filename": f.name}], ["acct"], ["bcs"], cols,
-                         cb_key="THING")
+                         cb_key="THING", force_pk=True)
     assert not any("AGILETIC" in i for i in res["issues"])
     types = {c_["col_name"]: c_["sql_type"] for c_ in res["columns"]}
     assert types == {"acct": "numeric(5,0)", "open_dt": "varchar(7)", "note": "varchar(5)"}   # note widened to its longest value
@@ -57,7 +57,7 @@ def test_agiletic_is_treated_like_every_other_company(tmp_path):
 def test_a_file_without_a_copybook_gets_text_columns_and_no_key(tmp_path):
     f = tmp_path / "FDICSWP_AGILETIC_NOCB_FLAT_20240101.csv"
     f.write_text("id,amount,close_date\n1,5,20240101\n2,6,20240102\n")
-    res = profile_source("AGILETIC|NOCB", [{"full_path": str(f), "s3_filename": f.name}], [], ["bcs"], [])
+    res = profile_source("AGILETIC|NOCB", [{"full_path": str(f), "s3_filename": f.name}], [], ["bcs"], [], force_pk=True)
     types = {c_["col_name"]: c_["sql_type"] for c_ in res["columns"]}
     assert types == {"id": "text", "amount": "text", "close_date": "text"}
     assert res["pk_cols"] == [] and not res["pk_valid"] and res.get("candidate_pk_cols")

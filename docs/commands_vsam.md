@@ -1,4 +1,4 @@
-# SWEEP CLI Command Reference - VSAM Migration Track (v5.8.8)
+# SWEEP CLI Command Reference - VSAM Migration Track (v5.89)
 
 Complete command reference for the **VSAM Migration Track** of the SWEEP Unified Data Migration Framework.
 
@@ -81,6 +81,19 @@ python3 sweep.py vsam run-all --workers 4 --bg
 ---
 
 ## 2. VSAM Step-by-Step Command Reference (Steps 01 - 07)
+
+### Primary keys: `--force-pk` (v5.89)
+By default **no VSAM table has a primary key**: Steps 03-05 and 07 ignore keys and Step 06 truncates every table and loads it again on every run (also when the file did not change). Pass `--force-pk` (or set `VSAM_FORCE_PK=1`) to every step - or once to `vsam run-all` - to give every table its key and upsert on it.
+
+| Rule with `--force-pk` | Behaviour |
+|---|---|
+| Key source | `korg_overrides` sheet (wins over everything) -> copybook KEY group -> mapping sheet. A table is keyless only if none names a key; a table with a key is never loaded keyless |
+| Key column missing from the file | the file fails (`PK_ERROR`), nothing is loaded, other tables continue |
+| Blank / NULL key | row rejected (`load_rejects`) |
+| Duplicate key in a file | last row loads, older copies rejected (`DUP_IN_FILE`) and counted as duplicate keys |
+| Table already has a key in the database | upserted, with or without the flag |
+
+Step 06 logs and reports for each table the strategy (`upsert` / `truncate + reload`), the key source, the table rows before, the rows removed by the truncate and the rows after; the SUMMARY ends with a `rows reconcile` line.
 
 ### Step 01: Extract Copybook Metadata (`extract` / `extract-copybooks`)
 Parses all COBOL copybooks (`.txt`, `.cbl`, `.cob`) in `vsam/inputs/copybooks/` (or `VSAM_COPYBOOK_DIR`) to extract column metadata, Cobol PICTURE datatypes, and identify candidate primary keys (fields grouped under `KEY` or `KEM`, or containing `KEY` in field name).
