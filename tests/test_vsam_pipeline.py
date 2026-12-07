@@ -2,10 +2,10 @@
 import pytest
 
 import sweep_common as c
-import vsam.vsam_06_load_data as v6
+import vsam.vsam_07_load_data as v6
 from vsam.common_mapping import get_last_3_digits, get_active_schemas_map, match_schema_by_last3
 from vsam.common_records import is_pk_val_invalid, is_sentinel_or_empty_val
-from vsam.vsam_06_pipeline import HELPERS, build_unit_script, parse_counts
+from vsam.vsam_07_pipeline import HELPERS, build_unit_script, parse_counts
 
 
 def _unit(arbiter, n_files=1):
@@ -189,12 +189,10 @@ def test_a_vsam_group_load_in_cluster_mode_matches_temp_mode_and_leaves_nothing(
 
 
 @pytest.mark.integration
-def test_step_06_only_loads_data_a_missing_key_is_an_error_pointing_to_step_05(pg_db, monkeypatch):
-    monkeypatch.setattr(v6, "FORCE_PK", True)
+def test_step_07_never_creates_a_key_the_arbiter_is_the_key_the_table_has(pg_db):
     c.run_psql("CREATE SCHEMA IF NOT EXISTS bcs; CREATE TABLE bcs.kq (a int NOT NULL, b text)")
-    spec = {"route_col": None, "expected_key": ["a"], "columns_meta": [{"col_name": "a", "sql_type": "integer"}]}
-    with pytest.raises(RuntimeError, match="--force-pk"):
-        v6.resolve_table("kq", [spec])
+    spec = {"route_col": None, "columns_meta": [{"col_name": "a", "sql_type": "integer"}]}
+    assert v6.resolve_table("kq", [spec])["arbiter"] == []                                 # keyless table: truncate + reload
     assert c.run_psql("SELECT count(*) FROM pg_index WHERE indrelid = 'bcs.kq'::regclass AND indisprimary", tuples_only=True) == "0"
-    c.run_psql("ALTER TABLE bcs.kq ADD CONSTRAINT pk_kq PRIMARY KEY (a)")                 # what Step 05 does
-    assert v6.resolve_table("kq", [spec])["arbiter"] == ["a"]
+    c.run_psql("ALTER TABLE bcs.kq ADD CONSTRAINT pk_kq PRIMARY KEY (a)")                 # what Step 06 apply-obj does
+    assert v6.resolve_table("kq", [spec])["arbiter"] == ["a"]                              # keyed table: upsert

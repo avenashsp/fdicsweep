@@ -9,9 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.90] - 2026-12-07
+
+### Added - VSAM Step 06 `apply-obj`: primary keys are a separate, optional step
+The VSAM pipeline now has 8 steps: 01 extract, 02 inventory, 03 type-gate, 04 gen-ddl, 05 apply-ddl, **06 apply-obj (new)**, **07 load-data (was 06)**, **08 validate (was 07)**. Modules: `vsam_06_apply_obj`, `vsam_07_load_data`, `vsam_07_pipeline`, `vsam_08_validate`; log / report / load-log file names follow (`vsam_07_load_data_report_*.xlsx`, `vsam_07_load_log_*.csv`, `vsam_08_validate_report_*.xlsx`).
+- `sweep.py vsam apply-obj` (alias `apply-pk`) creates the planned primary keys: the override sheet (`korg_overrides`) key wins, else the copybook KEY group; a table with neither stays keyless. `--tables a,b` keys only those tables, `--exclude x,y` leaves tables keyless (applied after `--tables`), `--schema s`, `--dry-run`. Names may be `table` or `schema.table`.
+- **Skip the step and every table stays keyless** (`vsam run-all --skip-apply-obj`, or run `load-data` right after `apply-ddl`); key chosen tables later by running `apply-obj` for them.
+- A key that the data cannot take (duplicates / NULLs in the key columns) is not created: the table stays keyless, the log says how many NULL-key rows and duplicated key values, the other tables continue, exit code 1. A table that already has the planned key is left alone; a different existing key is reported, never changed; a key column that is not a table column is reported. Report sheet `PrimaryKeys`; summary counts planned / selected / excluded / created / already in place / failed (by reason).
+- Steps 04 / 05: Step 04 only **plans** the keys (`gen_ddl/all_pk.sql`, new `gen_ddl/pk_plan.csv`); Step 05 creates tables only, no key.
+
+### Changed - Step 07 load-data decides per table by the key the table has
+- **Table with a primary key:** only valid rows load and are upserted. NULL / blank key rows are rejected (`PK_BLANK`, `PK_SENTINEL`), all-empty rows (`ALL_NULL`), of a repeated key the last row loads and older copies are rejected (`DUP_IN_FILE`, counted as duplicate keys); a key column missing from the file fails the file.
+- **Table without a key:** truncated and loaded again on every run; all rows load (duplicates and blank keys too) except records that are entirely empty / 0 / 9 (`ALL_NULL`, now also checked on keyless tables).
+- Step 03 only verifies keys (informational); Step 08 reports a planned key that was not applied as `KEYLESS (key not applied)` (not a failure) and fails only when a table's key differs from the planned one.
+
+### Removed
+- `--force-pk` (all VSAM steps, `vsam run-all`, `run-all`) and `VSAM_FORCE_PK` (setting it is an error that names Step 06). The legacy VSAM aliases `load-obj` / `load-objects` / `post-load` are gone (they were aliases of load-data).
+
+### Internal
+- Step 02 keeps a copybook key whose column is not in the file instead of dropping the whole key, so Step 03 / 04 report it. Golden SQL file updated (ALL_NULL rule on keyless units). Tests: existing VSAM end-to-end tests run through Step 06; new ones cover keyless runs (reload every run, duplicates / blank keys load, empty rows rejected), keys then upsert (DUP_IN_FILE / PK_BLANK), `--tables` / `--exclude` / `--dry-run` / `--schema` / re-run, a key blocked by duplicates and NULLs, a file without the key column, Step 08 key audit, the removed `VSAM_FORCE_PK`.
+
 ## [5.89] - 2026-12-06
 
-Version numbers now run 5.89, 5.9, 5.91, 5.92 ... (tools that compare versions numerically read 5.9 as lower than 5.89; the package and the git history are ordered by date).
+> `--force-pk` described below was replaced in 5.90 by the separate Step 06 `apply-obj`.
+
+Version numbers run 5.89, 5.90, 5.91, 5.92 ... (two digits after the dot, so they sort correctly).
 
 ### Changed - VSAM tables are keyless by default (primary keys only with `--force-pk`)
 - **Default run (no flag):** no VSAM table gets a primary key (Steps 03, 04, 05 and 07 ignore every key; Step 04 writes an empty `all_pk.sql`, Step 05 applies none). Step 06 **truncates every table and loads it again on EVERY run** - also when the file did not change (a keyless table can no longer be skipped as "unchanged"). Rows are not de-duplicated and nothing is rejected for a blank key. A table that already has a primary key in the database (created by an earlier `--force-pk` run) is still upserted, never truncated.

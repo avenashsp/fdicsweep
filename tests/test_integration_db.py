@@ -97,7 +97,7 @@ def test_lookup_failures_are_not_mistaken_for_empty_or_pkless(pg_db, monkeypatch
 
 
 def test_vsam_load_log_rows_use_uri_hash_schema_keys(pg_db):
-    from vsam import vsam_06_load_data as v6
+    from vsam import vsam_07_load_data as v6
     v6.write_load_log("s3://b/f.csv", "bss01104", "t", 10, 5, 0.5, 1)
     v6.write_load_log("s3://b/f.csv", "bcs", "t", 10, 7, 0.5, 1)
     v6.write_load_log("s3://b/f.csv", "bcs", "t", 10, 9, 0.5, 1)          # upsert, not a duplicate
@@ -106,7 +106,7 @@ def test_vsam_load_log_rows_use_uri_hash_schema_keys(pg_db):
 
 
 def test_vsam_failed_log_write_raises(pg_db):
-    from vsam import vsam_06_load_data as v6
+    from vsam import vsam_07_load_data as v6
     c.run_psql(f"DROP TABLE {c.CTL_SCHEMA}.load_log")
     with pytest.raises(RuntimeError):
         v6.write_load_log("s3://b/f.csv", "bcs", "t", 1, 1, 0.1, 1)

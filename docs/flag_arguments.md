@@ -1,4 +1,4 @@
-# SWEEP Migration Framework - Complete CLI Flags Reference (v5.89)
+# SWEEP Migration Framework - Complete CLI Flags Reference (v5.90)
 
 Complete flags reference for all CLI commands and python scripts in the **SWEEP Unified Data Migration Framework** across both **Oracle** and **VSAM** tracks.
 
@@ -28,7 +28,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 
 ---
 
-### VSAM Migration Track (7 Steps)
+### VSAM Migration Track (8 Steps)
 
 | Step | Script / Command | Available Flags |
 | :---: | :--- | :--- |
@@ -37,9 +37,10 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | **03** | `vsam.vsam_03_type_gate`<br>`python3 sweep.py vsam type-gate` | `'--workers WORKERS'`, `'--company COMPANY'`, `'--rows N|all'`, `'--bg'`, `'-h, --help'` |
 | **04** | `vsam.vsam_04_generate_ddl`<br>`python3 sweep.py vsam gen-ddl` | `'--company COMPANY'`, `'--execute'`, `'--bg'`, `'-h, --help'` |
 | **05** | `vsam.vsam_05_apply_ddl`<br>`python3 sweep.py vsam apply-ddl` | `'--skip-meta'`, `'--bg'`, `'-h, --help'` |
-| **06** | `vsam.vsam_06_load_data`<br>`python3 sweep.py vsam load-data` | `'--workers WORKERS'`, `'--company COMPANY'`, `'--tables TABLES'`, `'--limit-files LIMIT_FILES'`, `'--force-truncate'`, `'--force-pk'`, `'--reload'`, `'--max-rejects MAX_REJECTS'`, `'--staging {auto,cluster,temp}'`, `'--staging-min-mb STAGING_MIN_MB'`, `'--dry-run'`, `'--bg'`, `'-h, --help'` |
-| **07** | `vsam.vsam_07_validate`<br>`python3 sweep.py vsam validate` | `'--exact-counts'`, `'--tables TABLES'`, `'--schema SCHEMA'`, `'--bg'`, `'-h, --help'` |
-| **All** | `python3 sweep.py vsam run-all` | `'--workers WORKERS'`, `'--force-truncate'`, `'--force-pk'`, `'--tbl-col {headers,copybook}'`, `'--bg'`, `'-h, --help'` |
+| **06** | `vsam.vsam_06_apply_obj`<br>`python3 sweep.py vsam apply-obj` | `'--tables TABLES'`, `'--exclude EXCLUDE'`, `'--schema SCHEMA'`, `'--dry-run'`, `'--bg'`, `'-h, --help'` |
+| **07** | `vsam.vsam_07_load_data`<br>`python3 sweep.py vsam load-data` | `'--workers WORKERS'`, `'--company COMPANY'`, `'--tables TABLES'`, `'--limit-files LIMIT_FILES'`, `'--force-truncate'`, `'--reload'`, `'--max-rejects MAX_REJECTS'`, `'--staging {auto,cluster,temp}'`, `'--staging-min-mb STAGING_MIN_MB'`, `'--dry-run'`, `'--bg'`, `'-h, --help'` |
+| **08** | `vsam.vsam_08_validate`<br>`python3 sweep.py vsam validate` | `'--exact-counts'`, `'--tables TABLES'`, `'--schema SCHEMA'`, `'--bg'`, `'-h, --help'` |
+| **All** | `python3 sweep.py vsam run-all` | `'--workers WORKERS'`, `'--force-truncate'`, `'--skip-apply-obj'`, `'--tbl-col {headers,copybook}'`, `'--bg'`, `'-h, --help'` |
 
 ---
 
@@ -54,7 +55,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | `python3 sweep.py logs` | `'-f, --follow'`, `'-n, --lines LINES'`, `'--track {oracle,vsam}'`, `'--file FILE'`, `'-h, --help'` |
 | `python3 sweep.py stop` | `'--name NAME'`, `'--kill-db'`, `'-h, --help'` |
 | `python3 sweep.py cleanup-stage` | `'--dry-run'`, `'--lock-timeout LOCK_TIMEOUT'`, `'-h, --help'` |
-| `python3 sweep.py run-all` | `'--track {oracle,vsam,all}'`, `'--workers WORKERS'`, `'--force-truncate'`, `'--force-pk'`, `'--tbl-col {headers,copybook}'`, `'--bg'`, `'-h, --help'` |
+| `python3 sweep.py run-all` | `'--track {oracle,vsam,all}'`, `'--workers WORKERS'`, `'--force-truncate'`, `'--skip-apply-obj'`, `'--tbl-col {headers,copybook}'`, `'--bg'`, `'-h, --help'` |
 
 ---
 
@@ -252,8 +253,25 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 
 ---
 
-### Step 06: Schema-Segregated Streaming Ingestion & Dynamic Upsert (Merged Step)
-* **Script:** `vsam/vsam_06_load_data.py`
+### Step 06: Apply Primary Keys (optional)
+* **Script:** `vsam/vsam_06_apply_obj.py`
+* **CLI:** `python3 sweep.py vsam apply-obj` *(alias: `apply-pk`)*
+
+| Flag | Type | Default | Description | Example |
+| :--- | :--- | :--- | :--- | :--- |
+| `-h, --help` | flag | - | Show help message and exit | `python3 sweep.py vsam apply-obj -h` |
+| `--tables TABLES` | string | every table with a planned key | Comma-separated tables to key (`table` or `schema.table`) | `--tables stg_achfile_v` |
+| `--exclude EXCLUDE` | string | none | Comma-separated tables that stay keyless (applied after `--tables`) | `--exclude stg_ftxref_v` |
+| `--schema SCHEMA` | string | all schemas | Only tables of this schema | `--schema bss01104` |
+| `--dry-run` | flag | false | Check and list what would be applied; nothing is created | `--dry-run` |
+| `--bg` | flag | false | Run in background daemon | `python3 sweep.py vsam apply-obj --bg` |
+
+Keys come from the Step 04 plan (override sheet key, else copybook key). Skip the step and every table stays keyless. `--force-pk` / `VSAM_FORCE_PK` were removed in 5.90 (the env var is an error).
+
+---
+
+### Step 07: Schema-Segregated Streaming Ingestion & Dynamic Upsert (Merged Step)
+* **Script:** `vsam/vsam_07_load_data.py`
 * **CLI:** `python3 sweep.py vsam load-data` *(alias: `load`)*
 
 | Flag | Type | Default | Description | Example |
@@ -263,8 +281,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | `--company COMPANY`| string | all companies | Comma-separated company filter | `--company FDIC` |
 | `--tables TABLES`| string | all tables | Comma-separated target tables to load | `--tables vsamkorg` |
 | `--limit-files N`| integer | all files | Limit total number of files loaded (testing) | `--limit-files 2` |
-| `--force-pk` | flag | false | VSAM only (Steps 03, 04, 05, 06, 07 and `vsam run-all` / `run-all`; env `VSAM_FORCE_PK=1`). Every table gets its primary key (override sheet, else copybook) and Step 06 upserts on it. Without it no table has a key and every run truncates and reloads each table. Key column missing in the file = file fails; blank/NULL key rows rejected; duplicate keys: last row loads | `python3 sweep.py vsam run-all --force-pk` |
-| `--force-truncate` | flag | false | Tables without a PK are replaced by the newest snapshot automatically in a full run. In a PARTIAL run (`--company`, `--tables`, `--limit-files`) replacing a table that already has rows needs this flag, because other source files of the table may be missing | `--force-truncate` |
+| `--force-truncate` | flag | false | Tables without a PK (no Step 06 key) are replaced by the newest snapshot automatically in a full run. In a PARTIAL run (`--company`, `--tables`, `--limit-files`) replacing a table that already has rows needs this flag, because other source files of the table may be missing | `--force-truncate` |
 | `--staging` / `--staging-min-mb` | choice / float | auto / 256 | VSAM Step 06: same as the Oracle flags - big staging tables in UNLOGGED `sweep_stage` tables when the files of one load total at least the threshold | `--staging cluster` |
 | `--reload` | flag | false | VSAM Step 06: load files again even when their S3 LastModified / ETag / size are unchanged | `--reload` |
 | `--max-rejects` | int | 0 | VSAM Step 06: fail and roll back a file when this many rows are rejected (`BAD_VALUE`, `NOT_NULL`, `PK_BLANK`, `PK_SENTINEL`, `ALL_NULL`). `0` (default) = rejected rows never fail a file | `--max-rejects 25` |
@@ -273,8 +290,8 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 
 ---
 
-### Step 07: End-to-End Validation & Parity Audit
-* **Script:** `vsam/vsam_07_validate.py`
+### Step 08: End-to-End Validation & Parity Audit
+* **Script:** `vsam/vsam_08_validate.py`
 * **CLI:** `python3 sweep.py vsam validate` *(alias: `verify`)*
 
 | Flag | Type | Default | Description | Example |
@@ -339,7 +356,7 @@ Terminate running background migration jobs cleanly: each registered PID is veri
 | Flag | Type | Default | Description | Example |
 | :--- | :--- | :--- | :--- | :--- |
 | `-h, --help` | flag | - | Show help message and exit | `python3 sweep.py stop -h` |
-| `--name NAME` | string | all jobs | Specific background job name to terminate | `python3 sweep.py stop --name vsam_06_load_data` |
+| `--name NAME` | string | all jobs | Specific background job name to terminate | `python3 sweep.py stop --name vsam_07_load_data` |
 | `--kill-db` | flag | false | Also terminate in-flight PostgreSQL sessions opened by SWEEP (`application_name = 'sweep'`); other users' sessions are never touched | `python3 sweep.py stop --kill-db` |
 
 ---
@@ -352,7 +369,7 @@ Automated end-to-end execution across tracks.
 | `-h, --help` | flag | - | Show help message and exit | `python3 sweep.py run-all -h` |
 | `--track TRACK` | choice | `all` | Track to execute: `oracle`, `vsam`, or `all` | `python3 sweep.py run-all --track oracle` |
 | `--workers WORKERS`| integer | `4` | Parallel workers for ingestion steps | `python3 sweep.py run-all --workers 8` |
-| `--force-pk` | flag | false | Forwarded to the VSAM steps (see `--force-pk` above) | `python3 sweep.py run-all --force-pk` |
+| `--skip-apply-obj` | flag | false | VSAM: skip Step 06 (primary keys): every table stays keyless | `python3 sweep.py run-all --skip-apply-obj` |
 | `--force-truncate` | flag | false | Forwarded to the VSAM load step (see Step 06) | `python3 sweep.py run-all --force-truncate` |
 | `--tbl-col MODE` | choice | `headers` | Forwarded to VSAM Step 02 | `python3 sweep.py run-all --tbl-col copybook` |
 | `--bg` | flag | false | Run full pipeline as one detached background job (stops at the first failing step) | `python3 sweep.py run-all --track all --bg` |
@@ -382,8 +399,7 @@ All parameters can be pre-configured via `sweep.env` located in the root reposit
 | `SWEEP_ALT_KEY_TEMP_LIMIT_GB` | Oracle Step 06: cap (GB) on temporary files while the FK / key / alternate-key probes run (`0` = no cap); a missing privilege is ignored - set `temp_file_limit` in the parameter group then | `100` |
 | `SWEEP_STALL_WARN_MIN` | Minutes without progress (no data fed, no step finished) of a file load before SWEEP logs a warning with the live state of its database sessions (wait event, ages, blocking pid, running statement); repeated every N minutes; `0` = off | `20` |
 | `SWEEP_FILE_RETRIES` | Extra attempts of a **file load** that fails on a transient network / server error (S3 stream reset, lost or terminated connection, gzip cut short). The file is one transaction, so it is reloaded from the start; `0` = never retry. Data errors (rejects over the limit, count mismatch, constraint errors) and timeouts are never retried | `2` |
-| `VSAM_FORCE_PK` | Same as `--force-pk` for every VSAM step (`1`, `true`, `yes`, `on`) | off |
-| `SWEEP_VSAM_COUNT_ROWS` | VSAM Step 06 counts the rows of each table before its load (exact `count(*)`) for the before / removed / after numbers; `0` skips it (numbers show `n/a`) | `1` |
+| `SWEEP_VSAM_COUNT_ROWS` | VSAM Step 07 counts the rows of each table before its load (exact `count(*)`) for the before / removed / after numbers; `0` skips it (numbers show `n/a`) | `1` |
 | `SWEEP_DELTA_BATCH_ROWS` | Oracle Step 06 **delta mode**: a big file (chunked path) with a primary / unique key is loaded in committed batches of about this many rows (all versions of a key in one batch, last line wins); `0` = off, one transaction per file as before. A failed batch leaves the earlier batches committed; the file is then not marked as loaded | `5000000` |
 | `SWEEP_DELTA_WORK_MEM` | `work_mem` of one delta batch and of the prepare steps (e.g. `1GB`, `512MB`) | `1GB` |
 | `SWEEP_FILE_RETRY_WAIT` | Seconds before a file retry (multiplied by the attempt number: 30 s, then 60 s) | `30` |

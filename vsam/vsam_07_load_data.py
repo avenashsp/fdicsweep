@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
 =============================================================================
-vsam/vsam_06_load_data.py - Step 06: Schema-Segregated S3 Streaming & Upsert
+vsam/vsam_07_load_data.py - Step 07: Schema-Segregated S3 Streaming & Upsert
 =============================================================================
 Streams VSAM flat files from S3 into PostgreSQL with the SAME workflow as the Oracle track: temp staging tables,
-bulk \\copy, set-based validation in SQL, one transaction per file (see vsam/vsam_06_pipeline.py).
+bulk \\copy, set-based validation in SQL, one transaction per file (see vsam/vsam_07_pipeline.py).
 
-  1. Keys: NONE by default - every table is loaded keyless and REPLACED (truncate + reload) by each run. With --force-pk
-     a table with a key (korg_overrides first, else the copybook KEY group; never a guessed one) is UPSERTED: Step 05
-     applies the key, this step only loads data (a table that lacks its key is an ERROR, a key column that is not in
-     the file fails the file - a table is never loaded without a key that exists). Only a table that HAS a key in the
-     database is upserted; one without a key is truncated and reloaded.
+  1. Keys: this step never creates a key (Step 06 apply-obj does, for the tables you choose). A table that HAS a primary
+     key in the database is UPSERTED: only valid rows load (NULL / blank key rows are rejected, of a repeated key the
+     last row loads and older copies are rejected as duplicates). A table WITHOUT a key is truncated and loaded again
+     on EVERY run, with all its rows except the empty ones (ALL_NULL / sentinel / zero rows are rejected). A key column
+     that is not in the file fails the file.
   2. Latest file version per (company, source file) only; VSAM files are full snapshots.
   3. Schema routing: the korg column's last 3 digits select the active schema, anything else goes to `bcs`.
   4. Bad rows are rejected (BAD_VALUE, NOT_NULL, PK_BLANK, PK_SENTINEL, ALL_NULL) and listed in
@@ -21,8 +21,8 @@ bulk \\copy, set-based validation in SQL, one transaction per file (see vsam/vsa
      never deleted. Keyless tables are truncated and loaded again on EVERY run (also when their files did not change).
 
 Generates:
-  - outputs/vsam/vsam_06_load_log_<run_id>.csv
-  - reports/vsam/<db>_vsam_06_load_data_report_<ts>.xlsx
+  - outputs/vsam/vsam_07_load_log_<run_id>.csv
+  - reports/vsam/<db>_vsam_07_load_data_report_<ts>.xlsx
 =============================================================================
 """
 import argparse
@@ -69,10 +69,10 @@ from sweep_platform import atomic_write_json
 from sweep_s3meta import classify_loaded, head_many, make_meta, meta_from_row
 from sweep_streaming import stream_program_literal
 from vsam.common_colmap import effective_columns_meta, header_to_table_map
-from vsam.common_config import PG_ENCODING, force_pk_enabled
+from vsam.common_config import PG_ENCODING, reject_removed_force_pk
 from vsam.common_files import first_row, has_trailing_delim, pg_delim, pg_quote
 from vsam.common_mapping import get_active_schemas_map, get_all_active_schemas, get_korg_override_pkey
-from vsam.vsam_06_pipeline import build_unit_script, parse_counts
+from vsam.vsam_07_pipeline import build_unit_script, parse_counts
 from vsam.vsam_common import (
     OUT,
     build_table_ddl,
@@ -83,7 +83,7 @@ from vsam.vsam_common import (
     read_json,
 )
 
-logger = get_logger("vsam_06_load_data", "vsam_06_load_data")
+logger = get_logger("vsam_07_load_data", "vsam_07_load_data")
 LOCK = threading.Lock()
 ACTIVE_WORKERS_FILE = VSAM_LOGS_DIR / "active_workers.json"
 _ACTIVE_STREAMS = {}
@@ -95,11 +95,6 @@ PSQL_LOAD_OPTIONS = "-c synchronous_commit=off -c statement_timeout=0 -c lock_ti
 # rows needs --force-truncate.
 FORCE_TRUNCATE = False
 PARTIAL_RUN = False
-FORCE_PK = False          # --force-pk / VSAM_FORCE_PK=1: tables get the key of the override sheet / copybook (default: no keys)
-
-
-def pk_mode_enabled():
-    return FORCE_PK or force_pk_enabled()
 
 
 def _flush_active_streams():
@@ -138,7 +133,7 @@ def record_stream_end(worker_id):
 # load_log helpers
 # -----------------------------------------------------------------------------
 def load_log_sql(full_path, dest_schema, table, size_bytes, rows, seconds, worker_id, status="SUCCESS", message=None):
-    """One load_log row (keyed `<uri>#<schema>`, which Step 07 strips)."""
+    """One load_log row (keyed `<uri>#<schema>`, which Step 08 strips)."""
     msg_cols = ", message" if message else ""
     msg_val = f", {lit(message)}" if message else ""
     msg_upd = f", message={lit(message)}" if message else ""
@@ -192,24 +187,6 @@ def newer_snapshot_loaded(table, source_key, version):
 # -----------------------------------------------------------------------------
 # Per-file preparation (columns, key, routing)
 # -----------------------------------------------------------------------------
-def expected_key(task, tg):
-    """
-    Primary key the source must be loaded with: only with --force-pk - the Step 02 key (korg_overrides first, else the copybook
-    KEY group), else the Step 03 profile, else korg_overrides. Never guessed. Without --force-pk: none.
-    """
-    if not pk_mode_enabled():
-        return []
-    raw = str(task.get("key_columns", "") or "")
-    key = [norm_col(c.strip()) for c in re.split(r"[,;+]", raw) if c.strip()]
-    if not key:
-        key = [norm_col(c) for c in (tg.get("extracted_pk_cols") or []) if c]
-    if not key:
-        key = [norm_col(c) for c in get_korg_override_pkey(
-            task.get("source_company", ""), task.get("source_filename", task.get("source_file", "")),
-            task.get("s3_filename", "")) if c]
-    return key
-
-
 def prepare_file(task, tg_prof, cb_meta, index, worker_id, snapshot_msg=""):
     """Everything the SQL pipeline needs to know about one file. Raises RuntimeError when it cannot be loaded."""
     full_path = task["full_path"]
@@ -257,7 +234,6 @@ def prepare_file(task, tg_prof, cb_meta, index, worker_id, snapshot_msg=""):
             raw_cols.append(n)
     raw_cols.reverse()
 
-    tg_key = expected_key(task, tg)
     return {
         "i": index, "uri": full_path, "name": filename, "table": task["target_table"], "task": task,
         "source_key": source_key, "co": co, "src": src, "tg": tg, "cb_display": cb_display,
@@ -267,7 +243,7 @@ def prepare_file(task, tg_prof, cb_meta, index, worker_id, snapshot_msg=""):
         "delim_sql": pg_delim(delim_for(full_path)), "quote_sql": pg_quote(full_path),
         "size_bytes": int(size_mb * 1024 * 1024), "size_mb": size_mb, "worker_id": worker_id,
         "snapshot_msg": snapshot_msg or f"source={source_key};snapshot={task.get('version_date', '')}",
-        "expected_key": tg_key, "pk_error": tg.get("pk_error", "") if pk_mode_enabled() else "", "s3_meta": None,
+        "s3_meta": None,
         "has_schema_col": has_schema_col,
     }
 
@@ -310,50 +286,30 @@ def describe_unit(specs, arbiter):
     """(load strategy, where the key comes from) of a unit, for the log and the reports."""
     if not arbiter:
         return "truncate + reload", "none"
-    src = next((str(s["tg"].get("pk_source", "")).lower() for s in specs if str(s["tg"].get("pk_source", "")).upper() not in ("", "NONE")), "")
-    return "upsert", src or "existing key in the table"
+    return "upsert", "table primary key"
 
 
 def resolve_table(table, specs):
     """
-    Returns {dests, cols, arbiter ([] = keyless), has_data}. Step 06 only loads data: the primary key was applied by
-    Step 05. A table that is missing is created here as a safety net (with its key); an existing table that lacks the
-    expected key is an error - run Step 05 (apply-ddl) first.
+    Returns {dests, cols, arbiter ([] = keyless), has_data}. This step never creates a key: the arbiter is the primary key the
+    table has in the database (Step 06 apply-obj), none = keyless. A table that is missing is created here (keyless) as a safety net.
     """
     dests = destinations(specs)
-    expected = next((s["expected_key"] for s in specs if s["expected_key"]), [])
-    pk_sql = f"ADD CONSTRAINT {q('pk_' + table)} PRIMARY KEY ({', '.join(q(k) for k in expected)})" if expected else ""
-    created = set()
     for d in dests:
         if not check_table_exists(d, table):
             pre_sql, _ = build_table_ddl(d, table, specs[0]["columns_meta"], [])
             run_psql(f"CREATE SCHEMA IF NOT EXISTS {q(d)};\n{pre_sql}")
-            created.add(d)
-            logger.info(f"Provisioned table {d}.{table} on the fly.")
+            logger.info(f"Provisioned table {d}.{table} on the fly (no key).")
     pk = []
     for d in dests:
-        d_pk = live_pk(d, table)
-        if expected and not d_pk:
-            if d not in created:
-                raise RuntimeError(f"Primary key ({', '.join(expected)}) is not applied on {d}.{table}: run Steps 04-05 with --force-pk "
-                                   f"(gen-ddl, apply-ddl) first - with --force-pk a table is never loaded without its key.")
-            try:
-                run_psql(f"ALTER TABLE {q(d)}.{q(table)} {pk_sql};")
-            except RuntimeError as e:
-                raise RuntimeError(clip_error(f"Primary key ({', '.join(expected)}) cannot be applied to the new table {d}.{table}: {e}"))
-            d_pk = live_pk(d, table)
-        pk = pk or d_pk
+        pk = pk or live_pk(d, table)
     cols = load_table_meta(dests[0], table)["columns"]
     has_data = any(table_has_rows(d, table) for d in dests) if not pk else True
     return {"dests": dests, "cols": cols, "arbiter": pk, "has_data": has_data}
 
 
 def table_is_keyed(table, tasks, tg_prof):
-    """Cheap check used for planning: does this table have (or will it get) a primary key?"""
-    for t in tasks:
-        tg = tg_prof.get(f"{t.get('source_company', '')}|{t.get('source_filename', t.get('source_file', ''))}", {})
-        if expected_key(t, tg):
-            return True
+    """Cheap check used for planning: does this table have a primary key in the database?"""
     try:
         return bool(query_db_rows(
             f"SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid WHERE c.relname = {lit(table.lower())} "
@@ -485,10 +441,12 @@ def run_unit(table, specs, worker_id, run, tg_prof):
     record_stream_start(worker_id, "bcs", table, specs[0]["uri"], names if len(specs) == 1 else f"{len(specs)} files", sum(s["size_mb"] for s in specs))
     info = None
     try:
-        bad = [s for s in specs if s["pk_error"]]
-        if bad:
-            raise RuntimeError(bad[0]["pk_error"])
         info = resolve_table(table, specs)
+        for s in specs:
+            gone = [k for k in info["arbiter"] if k not in s["raw_cols"]]
+            if gone:
+                raise RuntimeError(f"Primary key column(s) {', '.join(gone)} of {table} are not in the file {s['name']}: "
+                                   f"the file is not loaded (the table has a primary key; load the right file or drop the key)")
         info["strategy"], info["pk_source"] = describe_unit(specs, info["arbiter"])
         before = {d: count_table_rows(d, table) for d in info["dests"]}
         info["rows_before_by_dest"] = before
@@ -751,7 +709,7 @@ def classify_tasks(tasks, tg_prof, reload, heads_live):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Step 06: Stream VSAM data from S3 to PostgreSQL with staged validation, upsert and schema segregation.")
+    parser = argparse.ArgumentParser(description="Step 07: Stream VSAM data from S3 to PostgreSQL with staged validation, upsert and schema segregation.")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--company", help="Comma-separated company filter")
     parser.add_argument("--tables", help="Comma-separated tables to load")
@@ -760,10 +718,6 @@ def main():
                         help="Tables without a primary key are replaced by the new snapshot automatically in a full run. "
                              "In a PARTIAL run (--company/--tables/--limit-files) replacing a table that already has rows "
                              "needs this flag, because other source files of the table may be missing.")
-    parser.add_argument("--force-pk", action="store_true",
-                        help="Load every table WITH its primary key (korg_overrides entry, else copybook key) and upsert on it; a key column "
-                             "missing from the file fails the file and a table is never loaded without a key that exists. "
-                             "Default: no keys - every run truncates each table and loads it again. Env VSAM_FORCE_PK=1")
     parser.add_argument("--reload", action="store_true", help="Load files again even when their S3 LastModified/ETag/size are unchanged")
     parser.add_argument("--max-rejects", type=int, default=DEFAULT_MAX_REJECTS,
                         help=f"Fail (and roll back) a file when this many rows are rejected (default {DEFAULT_MAX_REJECTS} = never; only technical errors fail a file)")
@@ -782,18 +736,17 @@ def main():
         staging, staging_min_mb = staging_settings(args.staging, args.staging_min_mb)      # flag > SWEEP_STAGING* env > default
     except ValueError as e:
         parser.error(str(e))
-    global FORCE_TRUNCATE, PARTIAL_RUN, FORCE_PK
-    FORCE_PK = force_pk_enabled(args.force_pk)
+    global FORCE_TRUNCATE, PARTIAL_RUN
+    reject_removed_force_pk()
     FORCE_TRUNCATE = args.force_truncate
     PARTIAL_RUN = bool(args.company or args.tables or args.limit_files)
 
     run_id = get_timestamp()
     logger.info("=" * 75)
-    logger.info(f"SWEEP VSAM MIGRATION - STEP 06: S3 STREAMING INGESTION (Run: {run_id})")
+    logger.info(f"SWEEP VSAM MIGRATION - STEP 07: S3 STREAMING INGESTION (Run: {run_id})")
     logger.info(f"Workers: {args.workers}")
-    logger.info("Primary keys: " + ("--force-pk - tables with a key (override sheet, else copybook) are upserted on it; a table is never loaded "
-                                    "without a key that exists; tables with no key anywhere are truncated and reloaded"
-                                    if FORCE_PK else "OFF - no table has a key: every run truncates each table and loads it again (use --force-pk for upserts)"))
+    logger.info("Primary keys: this step creates none - a table that has a key in the database is upserted (valid rows only), "
+                "a table without a key is truncated and loaded again on every run (Step 06 apply-obj creates keys)")
     logger.info("Strategy: staged load, one transaction per file (keyed tables: upsert of changed rows; "
                 "tables without a key: all their files replace the table together, on every run)")
     logger.info("Version Filter: LATEST FILE VERSION per (company, source file); VSAM files are full snapshots")
@@ -953,14 +906,14 @@ def main():
     record_stream_end(None)
 
     ts = get_timestamp()
-    log_csv = OUT / f"vsam_06_load_log_{run_id}.csv"
+    log_csv = OUT / f"vsam_07_load_log_{run_id}.csv"
     load_summary_rows = build_load_summary(results)
     schema_breakdown_rows = build_schema_breakdown(results)
     reject_summary, rejected_rows = build_reject_sheets(results)
     pd.DataFrame(load_summary_rows).to_csv(log_csv, index=False)
     logger.info(f"Load log saved: {log_csv}")
 
-    report_file = VSAM_REPORTS_DIR / f"{get_db_name()}_vsam_06_load_data_report_{ts}.xlsx"
+    report_file = VSAM_REPORTS_DIR / f"{get_db_name()}_vsam_07_load_data_report_{ts}.xlsx"
     VSAM_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     success_count = sum(1 for r in results if r["status"] == "SUCCESS")
     failed_count = sum(1 for r in results if r["status"] == "FAILED")
@@ -975,7 +928,7 @@ def main():
     pk_failed_files = sum(1 for r in results if r.get("pk_failure"))
     total_blank_keys = sum(r.get("rows_blank_key", 0) for r in results)
     run_overview_rows = [{
-        "run_id": run_id, "primary_keys": "--force-pk" if FORCE_PK else "OFF (keyless run)",
+        "run_id": run_id, 
         "tables_upserted": tables_upserted, "tables_truncated_and_reloaded": tables_replaced, "rows_removed_by_truncate": rows_removed,
         "files_failed_on_primary_key": pk_failed_files, "blank_or_null_key_rows_rejected": total_blank_keys,
         "total_tasks": len(tasks), "success": success_count, "failed": failed_count,
@@ -998,8 +951,7 @@ def main():
     rows_skipped = total_unchanged + total_dups   # identical rows (not touched) + duplicate key rows inside a file
     rows_read = sum(r.get("total_records", 0) for r in results if r["status"] == "SUCCESS")
     log_summary(logger, Path(__file__).name, [
-        "STEP 6:",
-        ("primary keys", "--force-pk" if FORCE_PK else "OFF (keyless run)"),
+        "STEP 7:",
         ("total s3 files", success_count + failed_count + n_skipped),
         ("  - loaded", success_count),
         ("  - failed", failed_count),

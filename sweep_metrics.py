@@ -54,13 +54,13 @@ def get_track_metrics(track_name, jobs=None):
                     parts = line.strip().split(None, 3)
                     if len(parts) >= 4:
                         p_pid, p_etimes, p_args = parts[0], parts[2], parts[3]
-                        if is_vsam and ("vsam_07_load_data" in p_args or "vsam_06_load_data" in p_args) and "sweep_bg.py" not in p_args and "monitor" not in p_args:
+                        if is_vsam and "vsam_07_load_data" in p_args and "sweep_bg.py" not in p_args and "monitor" not in p_args:
                             try:
                                 sec_val = int(p_etimes)
                             except ValueError:
                                 sec_val = 0
                             active_job = {
-                                "name": "vsam_07_load_data" if "vsam_07" in p_args else "vsam_06_load_data",
+                                "name": "vsam_07_load_data",
                                 "pid": int(p_pid),
                                 "alive": True,
                                 "status": "RUNNING",
@@ -286,7 +286,7 @@ def get_active_workers():
                                     "mb": 0.0,
                                     "seconds": sec_val
                                 })
-                        elif ("vsam_07_load_data" in p_args or "vsam_06_load_data" in p_args) and "python" in p_args and "sweep_bg.py" not in p_args:
+                        elif "vsam_07_load_data" in p_args and "python" in p_args and "sweep_bg.py" not in p_args:
                             key = ("VSAM", p_pid, "vsam_load_engine")
                             if key not in seen_keys and not any(w["track"] == "VSAM" for w in active_workers):
                                 seen_keys.add(key)

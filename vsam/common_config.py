@@ -144,13 +144,11 @@ IDENT = re.compile(r"^[A-Za-z][A-Za-z0-9_\-]*$")
 USAGE = re.compile(r"\b(COMPUTATIONAL-[1-5]|COMPUTATIONAL|COMP-[1-5]|COMP|BINARY|PACKED-DECIMAL)\b", re.I)
 
 
-def force_pk_enabled(flag: bool = False) -> bool:
-    """
-    True when VSAM tables get a primary key (--force-pk, or VSAM_FORCE_PK=1). Default: NO table gets a key - every run
-    truncates the table and loads it again. With the switch a table is keyless only when neither the override sheet nor the
-    copybook names a key; a key that exists is always applied and a table is never loaded without it.
-    """
-    return bool(flag) or str(os.getenv("VSAM_FORCE_PK", "")).strip().lower() in ("1", "true", "yes", "on")
+def reject_removed_force_pk():
+    """--force-pk / VSAM_FORCE_PK were removed in 5.90: keys are created by Step 06 (apply-obj). Fail loudly instead of ignoring them."""
+    if str(os.getenv("VSAM_FORCE_PK", "")).strip().lower() in ("1", "true", "yes", "on"):
+        raise SystemExit("VSAM_FORCE_PK was removed in v5.90: primary keys are created by Step 06 (sweep.py vsam apply-obj "
+                         "[--tables a,b] [--exclude x,y]); skip that step to keep the tables keyless. Unset VSAM_FORCE_PK.")
 
 
 def get_pipeline_mode(arg_mode: str = None) -> str:

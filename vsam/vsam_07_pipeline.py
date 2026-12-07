@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-vsam/vsam_06_pipeline.py - SQL pipeline of the VSAM Step 06 loader.
+vsam/vsam_07_pipeline.py - SQL pipeline of the VSAM Step 06 loader.
 
 Same workflow as the Oracle track (see oracle/oracle_06_pipeline.py): temp tables, bulk \\copy, set-based
 validation, ONE transaction per unit of work.
@@ -11,7 +11,7 @@ together, so they share one transaction and one connection):
     BEGIN
       \\copy every file into an all-text temp table (columns named after the table columns, via the Step 02 map)
       rows are routed to a destination schema from the korg column (last 3 digits -> active schema, else bcs)
-      keyed tables:  ALL_NULL / PK_BLANK / PK_SENTINEL rows are rejected
+      every table:   ALL_NULL rows (every column empty / 0s / 9s); keyed tables also PK_BLANK / PK_SENTINEL rows
       every table:   BAD_VALUE (pg_input_is_valid), NOT_NULL
       typed temp table, duplicates inside the file on the key (last row wins, DUP_IN_FILE)
       keyed:    INSERT ... ON CONFLICT (key) DO UPDATE ... WHERE (target) IS DISTINCT FROM (file)
@@ -66,9 +66,10 @@ def _reject_inserts(i, f, meta_cols, arbiter, keyed, N):
     out = []
     raw = N.raw_i(i)
     dest = dest_expr(f["route_col"])
+    all_cols = [c for c in f["raw_cols"] if not c.startswith("_skip")]
+    allsent = " AND ".join(f"pg_temp.sw_sent(r.{q(c)})" for c in all_cols) or "false"
+    reason, detail = [f"WHEN {allsent} THEN 'ALL_NULL'"], [f"WHEN {allsent} THEN 'All columns of the record are empty, blank or placeholder (0s / 9s) values'"]
     if keyed:
-        all_cols = [c for c in f["raw_cols"] if not c.startswith("_skip")]
-        allsent = " AND ".join(f"pg_temp.sw_sent(r.{q(c)})" for c in all_cols) or "false"
         blank_any = " OR ".join(f"pg_temp.sw_blank(r.{q(c)})" for c in arbiter)
         nines_any = " OR ".join(f"pg_temp.sw_nines(r.{q(c)})" for c in arbiter)
         blank_detail = ", ".join(
@@ -76,15 +77,15 @@ def _reject_inserts(i, f, meta_cols, arbiter, keyed, N):
         nines_detail = ", ".join(
             f"CASE WHEN pg_temp.sw_nines(r.{q(c)}) THEN {lit('PK column ' + c + ' contains sentinel value ')} || btrim(r.{q(c)}) END"
             for c in arbiter)
-        out.append(
-            f"INSERT INTO _rej SELECT {i}, x._dest, x._row_no, x._reason, x._detail, "
-            f"to_jsonb(x) - '_row_no' - '_reason' - '_detail' - '_dest' FROM ("
-            f"SELECT r.*, {dest} AS _dest, "
-            f"CASE WHEN {allsent} THEN 'ALL_NULL' WHEN {blank_any} THEN 'PK_BLANK' WHEN {nines_any} THEN 'PK_SENTINEL' END AS _reason, "
-            f"CASE WHEN {allsent} THEN 'All columns of the record are empty, blank or placeholder (0s / 9s) values' "
-            f"WHEN {blank_any} THEN array_to_string(ARRAY[{blank_detail}], '; ') "
-            f"WHEN {nines_any} THEN array_to_string(ARRAY[{nines_detail}], '; ') END AS _detail "
-            f"FROM {raw} r) x WHERE x._reason IS NOT NULL;\n")
+        reason += [f"WHEN {blank_any} THEN 'PK_BLANK'", f"WHEN {nines_any} THEN 'PK_SENTINEL'"]
+        detail += [f"WHEN {blank_any} THEN array_to_string(ARRAY[{blank_detail}], '; ')",
+                   f"WHEN {nines_any} THEN array_to_string(ARRAY[{nines_detail}], '; ')"]
+    out.append(
+        f"INSERT INTO _rej SELECT {i}, x._dest, x._row_no, x._reason, x._detail, "
+        f"to_jsonb(x) - '_row_no' - '_reason' - '_detail' - '_dest' FROM ("
+        f"SELECT r.*, {dest} AS _dest, "
+        f"CASE {' '.join(reason)} END AS _reason, CASE {' '.join(detail)} END AS _detail "
+        f"FROM {raw} r) x WHERE x._reason IS NOT NULL;\n")
 
     typed = [c for c in f["present"] if not _is_text(meta_cols[c]["type"])]
     if typed:

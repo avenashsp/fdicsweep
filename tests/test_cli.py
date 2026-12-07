@@ -10,7 +10,7 @@ def test_step_builds_module_command():
 
 
 def test_pipeline_orders_cover_every_script():
-    assert len(sweep.ORACLE_STEPS) == 8 and len(sweep.VSAM_STEPS) == 7
+    assert len(sweep.ORACLE_STEPS) == 8 and len(sweep.VSAM_STEPS) == 8
     for m in sweep.ORACLE_STEPS + sweep.VSAM_STEPS:
         track = m.split("_")[0]
         assert (sweep.BASE_DIR / track / f"{m}.py").exists()
@@ -43,7 +43,7 @@ def test_cli_version_and_help_run():
 def test_vsam_load_flags_are_exposed():
     out = subprocess.run([sys.executable, "sweep.py", "vsam", "load-data", "--help"], cwd=sweep.BASE_DIR,
                          capture_output=True, text=True).stdout
-    assert "--force-truncate" in out and "--dry-run" in out and "--force-pk" in out
+    assert "--force-truncate" in out and "--dry-run" in out and "--force-pk" not in out
 
 
 def test_dead_patch_commands_are_gone():

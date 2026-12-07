@@ -6,7 +6,7 @@ import pytest
 import oracle.oracle_06_load_data as o6
 import oracle.oracle_06_pipeline as pl
 from sweep_loadpipe import StageNames, probe_guard_begin, probe_guard_end
-from vsam.vsam_06_pipeline import build_unit_script
+from vsam.vsam_07_pipeline import build_unit_script
 
 COLS = {c: {"type": t, "notnull": False, "hasdef": False, "identity": "", "generated": ""}
         for c, t in (("id", "integer"), ("code", "text"), ("ref", "integer"), ("v", "text"))}

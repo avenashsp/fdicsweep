@@ -1,4 +1,4 @@
-# SWEEP: Unified Data Migration Framework (v5.89)
+# SWEEP: Unified Data Migration Framework (v5.90)
 
 SWEEP migrates large financial datasets into **AWS RDS Aurora PostgreSQL** from two sources:
 
@@ -42,7 +42,7 @@ Individual steps are modules, run from the repository root:
 
 ```bash
 python3 sweep.py vsam load-data --workers 4
-python3 -m vsam.vsam_06_load_data --workers 4      # same thing, without the CLI wrapper
+python3 -m vsam.vsam_07_load_data --workers 4      # same thing, without the CLI wrapper
 ```
 
 Every step exits `0` on success and non-zero on failure.
@@ -89,9 +89,9 @@ Exit code 0 means nothing is left behind.
 | 3 | `gate` type check | `type-gate` |
 | 4 | `gen-ddl` | `gen-ddl` |
 | 5 | `apply-ddl` | `apply-ddl` |
-| 6 | `load-data` (one transaction per file) | `load-data` |
-| 7 | `load-obj` (PK, indexes, FK, views, triggers) | `validate` |
-| 8 | `validate` | n/a |
+| 6 | `load-data` (one transaction per file) | `apply-obj` (primary keys, optional: `--tables` / `--exclude`) |
+| 7 | `load-obj` (PK, indexes, FK, views, triggers) | `load-data` (upsert with a key, truncate + reload without) |
+| 8 | `validate` | `validate` |
 
 ## Layout
 
@@ -125,4 +125,4 @@ python3 -m pytest                     # PG* env vars (or SWEEP_ALLOW_NO_PASSWORD
 - [VSAM commands](docs/commands_vsam.md)
 - [Flag and environment reference](docs/flag_arguments.md)
 - [Sample outputs](docs/sweep_outputs.md)
-- [Changelog](CHANGELOG_v5.89.md)
+- [Changelog](CHANGELOG_v5.90.md)

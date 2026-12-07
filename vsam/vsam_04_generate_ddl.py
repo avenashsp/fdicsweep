@@ -11,14 +11,15 @@ Generates valid PostgreSQL DDL for all VSAM target tables using:
 Every source company alike (no company is special):
   - Column types come from the copybook (standard COBOL -> PostgreSQL mapping). PIC X(n) and unsigned
     PIC 9(n) are varchar(n) (leading zeros kept); the data only widens them to the longest value. No dates / timestamps. Without a copybook every column is text (nothing is inferred).
-  - Keys come from korg_overrides (first) or the copybook KEY group only; nothing is auto-detected - and they are applied ONLY
-    with --force-pk. Without it no table gets a primary key (every run truncates the table and loads it again).
+  - Keys come from korg_overrides (first) or the copybook KEY group only; nothing is auto-detected. This step only PLANS them
+    (all_pk.sql, pk_plan.csv): the tables are created keyless (Step 05) and Step 06 apply-obj creates the keys you choose.
 
 Generates inside outputs/vsam/gen_ddl/:
   - outputs/vsam/gen_ddl/<schema>.sql      (CREATE SCHEMA + CREATE TABLE)
   - outputs/vsam/gen_ddl/all_tables.sql    (all tables combined)
   - outputs/vsam/gen_ddl/<schema>_pk.sql  (ALTER TABLE ADD PRIMARY KEY)
-  - outputs/vsam/gen_ddl/all_pk.sql       (all pk constraints combined)
+  - outputs/vsam/gen_ddl/all_pk.sql       (all pk constraints combined: the plan Step 06 apply-obj works from)
+  - outputs/vsam/gen_ddl/pk_plan.csv      (schema, table, key columns of every planned key)
   - reports/vsam/<db>_vsam_04_generate_ddl_report_<ts>.xlsx
 =============================================================================
 """
@@ -44,7 +45,7 @@ from sweep_common import (
     norm_col,
 )
 from vsam.common_colmap import effective_columns_meta
-from vsam.common_config import force_pk_enabled
+from vsam.common_config import reject_removed_force_pk
 from vsam.vsam_common import get_all_active_schemas, get_korg_override_pkey, load_csv_safe, load_master_copybook_info, OUT
 
 logger = get_logger("vsam_04_generate_ddl", "vsam_04_generate_ddl")
@@ -142,17 +143,13 @@ def main():
     parser = argparse.ArgumentParser(description="Step 04: Generate PostgreSQL DDL for VSAM tables.")
     parser.add_argument("--execute", action="store_true", help="Apply pre-load DDL to PostgreSQL immediately")
     parser.add_argument("--company", help="Comma-separated company filter")
-    parser.add_argument("--force-pk", action="store_true",
-                        help="Generate a primary key for every table that has one (korg_overrides entry, else copybook key). "
-                             "Default: no keys. Env VSAM_FORCE_PK=1")
     parser.add_argument("--bg", action="store_true", help="Run in background")
     args = parser.parse_args()
-    force_pk = force_pk_enabled(args.force_pk)
+    reject_removed_force_pk()
 
     logger.info("=" * 75)
     logger.info("SWEEP VSAM MIGRATION - STEP 04: TARGET DDL GENERATION")
-    logger.info("Primary keys: " + ("--force-pk (korg_overrides key, else copybook key)" if force_pk
-                                    else "OFF - no table gets a key (every run truncates and reloads); use --force-pk to apply keys"))
+    logger.info("Primary keys: planned only (override sheet key, else copybook key) in all_pk.sql / pk_plan.csv; Step 06 apply-obj creates them")
     logger.info("=" * 75)
 
     # Load Step 02 load matrix
@@ -201,7 +198,7 @@ def main():
     per_schema_pre = {}   # schema -> [pre_sql, ...]
     per_schema_post = {}  # schema -> [post_sql, ...]
     report = []
-    pk_errors = []        # --force-pk: a key column that is not a column of its table
+    pk_errors = []        # a key column that is not a column of its table
 
     for r in targets.itertuples():
         schema = r.target_schema
@@ -235,16 +232,13 @@ def main():
         cb_display = cb_name_raw if (cb_name_raw and cb_name_raw.upper() != "NO_COPYBOOK") else "NO_COPYBOOK"
         sc_display = schema_col if (schema_col and schema_col.upper() != "NO_KORG") else "NO_KORG"
 
-        # Keys exist only with --force-pk. The load matrix holds the Step 02 key (korg_overrides first, else copybook); fall
-        # back to the Step 03 profile or the override sheet if it was blank.
-        if not force_pk:
-            key_cols = []
-        else:
-            if not key_cols and tg.get("pk_cols"):
-                key_cols = [norm_col(c) for c in tg["pk_cols"] if c]
-            if not key_cols:
-                first_fn = src_rows["s3_filename"].iloc[0] if "s3_filename" in src_rows.columns else ""
-                key_cols = get_korg_override_pkey(co, src, first_fn)
+        # The load matrix holds the Step 02 key (korg_overrides first, else copybook); fall back to the Step 03 profile or the
+        # override sheet if it was blank.
+        if not key_cols and tg.get("pk_cols"):
+            key_cols = [norm_col(c) for c in tg["pk_cols"] if c]
+        if not key_cols:
+            first_fn = src_rows["s3_filename"].iloc[0] if "s3_filename" in src_rows.columns else ""
+            key_cols = get_korg_override_pkey(co, src, first_fn)
 
         if columns_meta:
             # Step 02 column map: columns named per --tbl-col, datatype from the mapped copybook column.
@@ -337,10 +331,8 @@ def main():
                            "schema_col": "", "detail": f"No copybook columns for {item.get('copybook_display')}"})
             continue
         cols = [{"col_name": f["col_name"], "field_name": f.get("field_name", ""), "sql_type": f["sql_type"], "is_filler": "NO"} for f in fields]
-        if force_pk:                 # the override sheet wins over the copybook key
-            key_cols = get_korg_override_pkey("", item.get("filename", ""), "") or [f["col_name"] for f in fields if f.get("is_key") == "YES"]
-        else:
-            key_cols = []
+        # the override sheet wins over the copybook key
+        key_cols = get_korg_override_pkey("", item.get("filename", ""), "") or [f["col_name"] for f in fields if f.get("is_key") == "YES"]
         if key_cols and not all(k in {c["col_name"] for c in cols} for k in key_cols):
             pk_errors.append(f"{only_schema or 'ALL'}.{table}")
             logger.error(f"[{table}] key column(s) {', '.join(key_cols)} are not copybook columns: the key cannot be created, table generated without it")
@@ -383,10 +375,19 @@ def main():
         all_post_file.write_text("\n".join(all_post_sql), encoding="utf-8")
         (VSAM_GEN_DDL_DIR / "vsam_04_all_pk.sql").write_text("\n".join(all_post_sql), encoding="utf-8")
     else:
-        empty_note = ("-- No primary keys: " + ("no table has a key in the override sheet / copybook.\n" if force_pk else
-                      "run without --force-pk (every run truncates the table and loads it again).\n"))
+        empty_note = "-- No primary keys: no table has a key in the override sheet / copybook.\n"
         all_post_file.write_text(empty_note, encoding="utf-8")
         (VSAM_GEN_DDL_DIR / "vsam_04_all_pk.sql").write_text(empty_note, encoding="utf-8")
+
+    plan = []
+    for stmts in per_schema_post.values():
+        for st in stmts:
+            m = re.search(r'ALTER TABLE\s+"([^"]+)"\."([^"]+)"\s+ADD CONSTRAINT\s+"[^"]+"\s+PRIMARY KEY\s*\(([^)]*)\)', st)
+            if m:
+                plan.append({"schema": m.group(1), "table": m.group(2),
+                             "key_columns": ", ".join(c.strip().strip('"') for c in m.group(3).split(","))})
+    pd.DataFrame(sorted(plan, key=lambda r: (r["schema"], r["table"])), columns=["schema", "table", "key_columns"]).to_csv(
+        VSAM_GEN_DDL_DIR / "pk_plan.csv", index=False)
 
     ts = get_timestamp()
     report_file = VSAM_REPORTS_DIR / f"{get_db_name()}_vsam_04_generate_ddl_report_{ts}.xlsx"
@@ -416,15 +417,14 @@ def main():
     gen_pks = {m for v in per_schema_post.values() for st in v for m in re.findall(r'ALTER TABLE\s+"([^"]+)"\."([^"]+)"', st)}
     log_summary(logger, Path(__file__).name, [
         "STEP 4:",
-        ("primary keys", "--force-pk" if force_pk else "OFF (keyless run)"),
         ("schemas generated", len({sch for sch, _ in gen_tables})),
         ("tables generated", len(gen_tables)),
-        ("  - with pk (upsert on load)", len(gen_pks)),
-        ("  - without pk (truncate + reload on every run)", len(gen_tables) - len(gen_pks)),
-        ("pk generated", len(gen_pks)),
-        ("pk errors (key column not in the table)", len(set(pk_errors))),
+        ("  - with a planned pk (Step 06 apply-obj)", len(gen_pks)),
+        ("  - without a key anywhere (always keyless)", len(gen_tables) - len(gen_pks)),
+        ("pk planned", len(gen_pks)),
+        ("pk errors (key column not in the table, key not planned)", len(set(pk_errors))),
     ])
-    return True        # a missing key column is reported above and fails that file in Step 06; it does not block every other table
+    return True        # a missing key column is reported above and is reported here; it does not block every other table
 
 
 if __name__ == "__main__":
