@@ -20,9 +20,10 @@ work in committed steps:
     phase 4  finish    row-count check over all phases, rejects + load_log row, staging dropped.
 
 Two options (both only for batched loads, see oracle_06_load_data --plain-insert / --skip-batches):
-  plain insert   every batch first tries a plain INSERT of its rows, sorted by partition key + primary key (no alternate-key probe,
-                 no ON CONFLICT). A unique violation rolls that batch back and re-runs THAT batch through the probe + upsert path;
-                 the next batch tries the plain insert again.
+  plain insert   every batch first inserts its rows, sorted by partition key + primary key, with INSERT ... ON CONFLICT DO NOTHING
+                 (no probe): a row that clashes with the table on the primary key or an alternate key is just skipped, the others go
+                 in; no rollback. Only the rows that did not go in (and rows with a NULL key column) then run through the normal
+                 alternate-key probe + upsert of the same transaction: updated / unchanged / ALT_KEY_CONFLICT as before.
   skip batches   the first N batches are not loaded: they are known to be committed by an earlier run of this file (their rows
                  are counted as `skipped` so the row counts still reconcile).
 
@@ -186,14 +187,21 @@ def insert_order(plan, header_cols, part_cols):
     return order + [c for c in plan["arbiter"]["cols"] if c in header_cols and c not in order]
 
 
-def plain_insert_statements(tgt, header_cols, identity, stg, sfx):
-    """Plain INSERT of the (already sorted, already de-duplicated) batch rows and the counters the upsert path would write."""
+def plain_insert_statements(tgt, header_cols, identity, stg, sfx, key_cols):
+    """
+    First pass of a plain-insert batch: INSERT ... ON CONFLICT DO NOTHING (no conflict target: a clash on the primary key or on
+    any alternate key skips that row and the insert goes on) of the rows with a complete key, already sorted. The rows that went
+    in are deleted from the batch staging table; what is left (clashes, rows with a NULL key column) is handled by the normal
+    alternate-key probe + upsert that follows. Counter `plain` = rows inserted here, `left` = rows left for the probe + upsert.
+    """
     head = ", ".join(q(c) for c in header_cols)
+    keys = ", ".join(q(c) for c in key_cols)
+    join = " AND ".join(f"s.{q(c)} = i.{q(c)}" for c in key_cols)
     return [f"WITH ins AS (INSERT INTO {tgt} AS t ({head})" + (" OVERRIDING SYSTEM VALUE" if identity else "") +
-            f" SELECT {head} FROM {stg} RETURNING 1) INSERT INTO _c SELECT 'inserted{sfx}', count(*) FROM ins "
-            f"UNION ALL SELECT 'updated{sfx}', 0;\n",
-            f"INSERT INTO _c SELECT 'unchanged{sfx}', (SELECT n FROM _c WHERE k = 'staged{sfx}') - "
-            f"(SELECT sum(n) FROM _c WHERE k IN ('inserted{sfx}', 'updated{sfx}'));\n"]
+            f" SELECT {head} FROM {stg} WHERE {_notnull(key_cols)} ON CONFLICT DO NOTHING RETURNING {keys}), "
+            f"d AS (DELETE FROM {stg} s USING ins i WHERE {join} RETURNING 1) "
+            f"INSERT INTO _c SELECT 'plain{sfx}', count(*) FROM d;\n",
+            f"INSERT INTO _c SELECT 'left{sfx}', count(*) FROM {stg};\n"]
 
 
 def skipped_predicate(plan, meta, bounds, skip):
@@ -235,7 +243,8 @@ def batch_predicate(plan, meta, bounds, i):
 def batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem, plain=False, order=()):
     """
     One batch: the rows of its key range -> last version per key -> alternate keys -> upsert -> counters -> COMMIT.
-    plain=True: the batch rows are sorted by `order` and inserted with a plain INSERT (no alternate-key probe, no ON CONFLICT).
+    plain=True: the batch rows are sorted by `order` and first inserted with INSERT ... ON CONFLICT DO NOTHING; only the rows that
+    did not go in (clashes) are then probed and upserted.
     Counters / rejects are written to the committed tables inside the same transaction, so a rolled-back batch leaves none.
     """
     b = i + 1
@@ -281,8 +290,14 @@ def batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bound
                        f"key {key['name']} ({','.join(key['cols'])})"))
     mark("duplicates inside the file")
 
-    # alternate keys already used by a DIFFERENT row of the table (a plain insert has no probe: the unique indexes decide)
-    if plan["alt_keys"] and not plain:
+    # plain insert: the rows that are new go in first (a clash only skips that row); the rest continues below
+    if plain:
+        for stmt in plain_insert_statements(tgt, header_cols, plan["identity"], stg, sfx, arb["cols"]):
+            add(stmt)
+        mark("plain insert")
+
+    # alternate keys already used by a DIFFERENT row of the table
+    if plan["alt_keys"]:
         a_cols = arb["cols"]
         add(probe_guard_begin())
         for key in plan["alt_keys"]:
@@ -300,12 +315,13 @@ def batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bound
         f"INSERT INTO _c SELECT 'dup{sfx}', count(DISTINCT row_no) FROM _rej WHERE reason = 'DUP_IN_FILE';\n"
         "INSERT INTO _c SELECT 'dupkey|' || detail || '" + sfx + "', count(DISTINCT row_no) FROM _rej WHERE reason = 'DUP_IN_FILE' GROUP BY detail;\n"
         f"INSERT INTO _c SELECT 'staged{sfx}', count(*) FROM {stg};\n")
-    for stmt in (plain_insert_statements(tgt, header_cols, plan["identity"], stg, sfx) if plain else
-                 upsert_statements(tgt, header_cols, cols, arb, plan["present"], plan["identity"], stg=stg, sfx=sfx,
-                                   existing=names.existing, names=names)):
+    for stmt in upsert_statements(tgt, header_cols, cols, arb, plan["present"], plan["identity"], stg=stg, sfx=sfx,
+                                  existing=names.existing, names=names):
         add(stmt)
+    if plain:   # rows inserted by the plain pass count as inserted too
+        add(f"UPDATE _c SET n = n + (SELECT n FROM _c WHERE k = 'plain{sfx}') WHERE k = 'inserted{sfx}';\n")
     add(f"DROP TABLE {stg};\n")
-    mark("plain insert" if plain else "upsert")
+    mark("probe + upsert of the rows left" if plain else "upsert")
     add(f"INSERT INTO {names.cnt} SELECT k, n FROM _c;\n"
         f"INSERT INTO {names.rejp} SELECT * FROM _rej WHERE reason <> 'DUP_IN_FILE';\n"
         f"INSERT INTO {names.rejp} SELECT * FROM _rej WHERE reason = 'DUP_IN_FILE' ORDER BY row_no LIMIT {DUP_SAMPLE_PER_BATCH};\n")
@@ -407,8 +423,8 @@ def run_delta_load(*, uri, schema, table, header_cols, meta, plan, trigger_mode,
         order = ()
         if plain_insert:
             order = insert_order(plan, header_cols, partition_columns(schema, table))
-            log.info(f"{label}: plain insert mode - every batch tries a plain INSERT sorted by {', '.join(order)}; only a batch that "
-                     f"hits a unique violation re-runs through the alternate-key probe + upsert")
+            log.info(f"{label}: plain insert mode - every batch inserts its rows sorted by {', '.join(order)} with ON CONFLICT "
+                     f"DO NOTHING; only the rows that clash are probed and upserted")
         n_skip = 0
         if skip_batches:
             if skip_batches >= total:
@@ -421,30 +437,20 @@ def run_delta_load(*, uri, schema, table, header_cols, meta, plan, trigger_mode,
             log.info(f"{label}: skipping batches 1-{skip_batches} of {total} ({n_skip:,} rows): assumed committed by an earlier run of "
                      f"this file, not loaded and not checked again")
 
-        modes = {"plain insert": 0, "fallback to probe + upsert": 0, "probe + upsert": 0}
+        modes = {"plain insert": 0, "probe + upsert": 0}
         t_batches, rows_done = time.time(), 0
         for i in range(skip_batches, total):
-            how = "probe + upsert"
-            res = None
-            if plain_insert:
-                res = run(batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem,
-                                    plain=True, order=order), f"batch {i + 1}/{total} (plain insert)")
-                how = "plain insert"
-                if res.returncode != 0 and "violates unique constraint" in (res.stderr or ""):
-                    m = re.search(r'violates unique constraint "([^"]+)"', res.stderr)
-                    log.warning(f"{label}: batch {i + 1}/{total}: plain insert hit a unique violation"
-                                f"{' on ' + m.group(1) if m else ''}; the batch was rolled back and runs again through the "
-                                f"alternate-key probe + upsert")
-                    res, how = None, "fallback to probe + upsert"
-            if res is None:
-                res = run(batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem),
-                          f"batch {i + 1}/{total}")
+            res = run(batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem,
+                                plain=plain_insert, order=order), f"batch {i + 1}/{total}" + (" (plain insert)" if plain_insert else ""))
             if res.returncode != 0:
                 note = (f"Delta load stopped in batch {i + 1} of {total}: {i} batch(es) are already committed in {schema}.{table}; "
                         f"the file is not marked as loaded - load it again to reload it from the start (upserts are idempotent).")
                 return stop(res, note)
             c = parse_output(res.stdout)[0]
-            modes[how] += 1
+            how = "probe + upsert"
+            if plain_insert:
+                how = (f"plain insert, {c.get('left', 0):,} rows left for probe + upsert" if c.get("left") else "plain insert")
+            modes["plain insert" if how.startswith("plain") else how] += 1
             log.info(f"{label}: batch {i + 1}/{total} committed ({how}) - {c.get('bin', 0):,} rows: {c.get('inserted', 0):,} inserted, "
                      f"{c.get('updated', 0):,} updated, {c.get('unchanged', 0):,} unchanged, {c.get('rejected', 0):,} rejected, "
                      f"{c.get('dup', 0):,} superseded/duplicate")

@@ -1,4 +1,4 @@
-# SWEEP: Unified Data Migration Framework (v5.92)
+# SWEEP: Unified Data Migration Framework (v5.93)
 
 SWEEP migrates large financial datasets into **AWS RDS Aurora PostgreSQL** from two sources:
 
@@ -125,4 +125,4 @@ python3 -m pytest                     # PG* env vars (or SWEEP_ALLOW_NO_PASSWORD
 - [VSAM commands](docs/commands_vsam.md)
 - [Flag and environment reference](docs/flag_arguments.md)
 - [Sample outputs](docs/sweep_outputs.md)
-- [Changelog](CHANGELOG_v5.92.md)
+- [Changelog](CHANGELOG_v5.93.md)

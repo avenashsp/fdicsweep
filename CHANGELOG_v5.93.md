@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.93] - 2026-12-07
+
+### Changed - `--plain-insert`: a clash no longer rolls the batch back
+- The plain insert is now `INSERT ... ON CONFLICT DO NOTHING` (no conflict target) of the batch rows, sorted by partition key + primary key. A row that clashes with the table on the primary key or an alternate key is skipped and the insert goes on - **no rollback, no re-run of the batch**. The rows that went in are removed from the batch staging table; the few rows that are left (clashes, and rows with a NULL key column) run through the normal alternate-key probe + upsert **in the same transaction**: existing key -> updated / unchanged, alternate key used by another row -> `ALT_KEY_CONFLICT`. Counts and rejects are the same as the upsert path.
+- Log line per batch: `batch i/N committed (plain insert, X rows left for probe + upsert)`; `batch_modes` counts `plain insert` (the "fallback" mode of 5.92 is gone). A batch of only new rows costs the same as before; a batch with a few clashes probes only those rows.
+
 ## [5.92] - 2026-12-07
 
 ### Added - `--plain-insert` and `--skip-batches N` (Oracle Step 06, batched loads of big keyed files)

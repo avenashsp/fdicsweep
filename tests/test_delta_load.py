@@ -374,7 +374,9 @@ def test_plain_insert_loads_new_rows_like_the_upsert_path_and_sorts_by_key(gz_fi
     assert _no_stage_tables() == "0"
 
 
-def test_a_batch_with_a_primary_key_clash_falls_back_and_the_next_batch_is_plain_again(gz_file):
+def test_a_primary_key_clash_only_sets_that_row_aside_and_the_rest_of_the_batch_is_inserted(gz_file, caplog):
+    import logging
+    caplog.set_level(logging.INFO)
     for n in ("single", "delta"):
         _t("ds", n, DDL_AK)
         c.run_psql(f"INSERT INTO ds.{n} VALUES (1, 'c1', 'old'), (2, 'zz', 'old')")        # clash inside the FIRST batch (ids 1-4)
@@ -383,10 +385,11 @@ def test_a_batch_with_a_primary_key_clash_falls_back_and_the_next_batch_is_plain
     assert (a.status, b.status) == ("SUCCESS", "SUCCESS"), b.error
     assert _counts(b) == _counts(a) and b.updated == 2
     assert _state("ds", "delta") == _state("ds", "single")
-    assert _modes(b) == {"plain insert": "2", "fallback to probe + upsert": "1"}
+    assert _modes(b) == {"plain insert": "3"}
+    assert "committed (plain insert, 2 rows left for probe + upsert)" in caplog.text and "rolled back" not in caplog.text
 
 
-def test_an_alternate_key_clash_with_a_row_in_the_table_falls_back_and_is_rejected_like_before(gz_file):
+def test_an_alternate_key_clash_with_a_row_in_the_table_is_rejected_like_before(gz_file):
     for n in ("single", "delta"):
         _t("ds", n, DDL_AK)
         c.run_psql(f"INSERT INTO ds.{n} VALUES (100, 'c6', 'old')")                          # code c6 is wanted by id 6 (second batch)
@@ -395,7 +398,7 @@ def test_an_alternate_key_clash_with_a_row_in_the_table_falls_back_and_is_reject
     assert (a.status, b.status) == ("SUCCESS", "SUCCESS"), b.error
     assert _counts(b) == _counts(a) and b.rejected == 1
     assert _state("ds", "delta") == _state("ds", "single")
-    assert _modes(b) == {"plain insert": "2", "fallback to probe + upsert": "1"}
+    assert _modes(b) == {"plain insert": "3"}
 
 
 def test_plain_insert_into_a_partitioned_table_is_sorted_by_the_partition_key(gz_file):

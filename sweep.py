@@ -671,7 +671,7 @@ def main():
     o_load.add_argument("--dry-run", action="store_true", help="Simulate load")
     o_load.add_argument("--reload", action="store_true", help="Force reloading/upserting files even if previously loaded")
     o_load.add_argument("--max-rejects", type=int, default=None, help="Fail a file when this many rows are rejected (default 0 = never fail; N = fail the file at N rejects)")
-    o_load.add_argument("--plain-insert", action="store_true", help="Batched loads of big keyed files: try a plain sorted INSERT per batch (no probe / ON CONFLICT); a batch with a unique violation re-runs through probe + upsert. Combine with --tables")
+    o_load.add_argument("--plain-insert", action="store_true", help="Batched loads of big keyed files: insert each batch sorted with ON CONFLICT DO NOTHING (no probe); only the clashing rows are probed + upserted. Combine with --tables")
     o_load.add_argument("--skip-batches", type=int, default=0, metavar="N", help="Batched loads: do not load the first N batches (already committed by an earlier run of this file; same file and batch size). Combine with --filename")
     o_load.add_argument("--fast-bulk", action="store_true", help="Direct COPY (no staging, no bad-row isolation) for bare tables: no keys, FK, CHECK, indexes or triggers; may already hold rows")
     o_load.add_argument("--staging", choices=["auto", "cluster", "temp"], default=None, help="Where the big staging tables live: cluster (UNLOGGED tables in sweep_stage on the Aurora cluster volume), temp (local disk) or auto (cluster for files >= --staging-min-mb; default auto, env SWEEP_STAGING)")

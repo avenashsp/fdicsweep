@@ -217,7 +217,7 @@ class LoadOutcome(NamedTuple):
     path: str = ""            # how the file was loaded: fast bulk / staged / staged in chunks
     staging: str = ""         # where the big staging tables lived: temp (local disk) / cluster (sweep_stage) / '' (fast bulk)
     skipped: int = 0          # rows of batches skipped with --skip-batches (assumed committed by an earlier run)
-    batch_modes: str = ""     # delta loads: how the batches were loaded (plain insert / fallback / probe + upsert / skipped)
+    batch_modes: str = ""     # delta loads: how the batches were loaded (plain insert / probe + upsert / skipped)
 
 
 META_CACHE = {}
@@ -742,9 +742,9 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true", help="Dry run: show what would be loaded without database writes")
     parser.add_argument("--reload", action="store_true", help="Force reloading/upserting files even if previously loaded")
     parser.add_argument("--plain-insert", action="store_true",
-                        help="Batched (delta) loads of big keyed files: every batch first tries a plain INSERT sorted by partition key + primary key "
-                             "(no alternate-key probe, no ON CONFLICT); a batch that hits a unique violation is rolled back and re-runs through the "
-                             "probe + upsert path. Use with --tables for the big table(s)")
+                        help="Batched (delta) loads of big keyed files: every batch first inserts its rows sorted by partition key + primary key "
+                             "with ON CONFLICT DO NOTHING (no probe); only the rows that clash are then probed and upserted. "
+                             "Use with --tables for the big table(s)")
     parser.add_argument("--skip-batches", type=int, default=0, metavar="N",
                         help="Batched (delta) loads: do not load the first N batches - they are known to be committed by an earlier run of this file "
                              "(same file and SWEEP_DELTA_BATCH_ROWS). Use with --filename; applies to every batched file of the run")
