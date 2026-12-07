@@ -11,12 +11,12 @@ work in committed steps:
                        load) and appended to ONE committed UNLOGGED table `sweep_stage._all_<token>` (record number kept).
                        The target table is not touched. Rejected rows go to a committed reject table.
     phase 2  prepare   index on key + record number; the key range is cut into batches of ~`batch_rows` rows (a key is never
-                       split: every version of a key lands in the same batch). With alternate unique keys, a pre-pass finds
-                       - over the LAST version of every key, in hash slices that fit in memory - the rows that lose an
-                       alternate-key duplicate, so the outcome does not depend on which batch a row falls in.
+                       split: every version of a key lands in the same batch).
     phase 3  batches   one transaction per batch: take the batch rows, keep the last version of every key (the older ones are
-                       counted as duplicates = "superseded"), drop the alternate-key losers, probe the alternate keys against
-                       the target, upsert, COMMIT. A transient failure re-runs only that batch (an upsert is idempotent).
+                       counted as duplicates = "superseded"), keep the last row of every alternate-key value inside the batch,
+                       probe the alternate keys against the target (a row whose alternate key is used by a different row that is
+                       already in the table - also one an earlier batch of this file committed - is rejected ALT_KEY_CONFLICT),
+                       upsert, COMMIT. A transient failure re-runs only that batch (an upsert is idempotent).
     phase 4  finish    row-count check over all phases, rejects + load_log row, staging dropped.
 
 The file counts as loaded only after phase 4. A failure in phase 3 leaves the batches that already committed in the target
@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import time
 
 from sweep_common import lit, q, run_load_with_retries, run_psql, run_psql_script_stream, stall_seconds, log_stall
 from sweep_loadpipe import (MAX_DUP_ROWS_PRINTED, MAX_REJECT_ROWS_PRINTED, REJECT_TABLE, StageNames, chunked_script, probe_guard_begin,
@@ -117,19 +118,10 @@ def phase1_epilogue(max_rejects, names):
 
 
 # -----------------------------------------------------------------------------
-# phase 2: index, batch boundaries, alternate-key pre-pass
+# phase 2: index, batch boundaries
 # -----------------------------------------------------------------------------
-def alt_key_columns(plan):
-    cols = []
-    for key in plan["alt_keys"]:
-        for c in key["cols"]:
-            if c not in cols:
-                cols.append(c)
-    return cols
-
-
 def prepare_sql(plan, names, batch_rows, work_mem):
-    """Index + check + batch boundaries (+ the last version of every key when there are alternate keys). Prints @@ALL@@ / @@FIN@@ / @@BND@@."""
+    """Index + check + batch boundaries. Prints @@ALL@@ / @@BND@@."""
     kc = plan["arbiter"]["cols"]
     keys = _key(kc)
     s = [_HEADER, f"SET work_mem = '{work_mem}';\nSET maintenance_work_mem = '{work_mem}';\n",
@@ -142,49 +134,30 @@ def prepare_sql(plan, names, batch_rows, work_mem):
          "SELECT '@@BND@@' || json_build_array(" + ", ".join(f"{q(c)}::text" for c in kc) + ") FROM "
          f"(SELECT DISTINCT {keys} FROM (SELECT {keys}, row_number() OVER (ORDER BY {keys}) AS rn FROM {names.all} "
          f"WHERE {_notnull(kc)}) x WHERE rn > 1 AND (rn - 1) % {int(batch_rows)} = 0) d ORDER BY {keys};\n"]
-    if plan["alt_keys"]:
-        ak = ", ".join(q(c) for c in alt_key_columns(plan))
-        nn = _notnull(kc)
-        s.append(f"CREATE UNLOGGED TABLE {names.fin} AS "
-                 f"SELECT DISTINCT ON ({keys}) _row_no AS row_no, {ak} FROM {names.all} WHERE {nn} ORDER BY {keys}, _row_no DESC;\n"
-                 f"INSERT INTO {names.fin} SELECT _row_no, {ak} FROM {names.all} WHERE NOT ({nn});\n"
-                 f"ANALYZE {names.fin};\n"
-                 f"CREATE UNLOGGED TABLE {names.akd} (row_no bigint PRIMARY KEY, ak int NOT NULL);\n"
-                 f"SELECT '@@FIN@@' || count(*) FROM {names.fin};\n")
     return "".join(s)
+
+
+def eta_text(done, total, elapsed, rows_done, rows_total):
+    """Progress line after a batch: batches and rows done, time so far, average per batch, estimate of the time left."""
+    per = elapsed / done if done else 0
+    left = per * (total - done)
+
+    def hm(sec):
+        sec = int(sec)
+        return f"{sec // 3600}h {sec % 3600 // 60:02d}m" if sec >= 3600 else f"{sec // 60}m {sec % 60:02d}s"
+    return (f"progress {done}/{total} batches, {rows_done:,} of {rows_total:,} rows ({100 * done / total:.0f}%); elapsed {hm(elapsed)}, "
+            f"average {hm(per)} per batch, about {hm(left)} left")
 
 
 def parse_prepare(stdout):
-    """(rows in the delta table, rows of last versions or None, [boundary key values])"""
-    n_all, n_fin, bounds = 0, None, []
+    """(rows in the delta table, [boundary key values])"""
+    n_all, bounds = 0, []
     for line in (stdout or "").splitlines():
         if line.startswith("@@ALL@@"):
             n_all = int(line[7:])
-        elif line.startswith("@@FIN@@"):
-            n_fin = int(line[7:])
         elif line.startswith("@@BND@@"):
             bounds.append([str(v) for v in json.loads(line[7:])])
-    return n_all, n_fin, bounds
-
-
-def alt_prepass_sql(plan, names, slices, work_mem):
-    """
-    Among the LAST versions of the keys, every row that has a later row with the same value of an alternate key loses (last row
-    wins, same rule as a normal load). One statement per hash slice of the alternate-key value, so the sort stays small.
-    Alternate keys are handled in order; a loser of an earlier key no longer takes part in the next one.
-    """
-    s = [_HEADER, f"SET work_mem = '{work_mem}';\n", MARK_SQL]
-    for i, key in enumerate(plan["alt_keys"]):
-        kc = ", ".join(q(c) for c in key["cols"])
-        for sl in range(slices):
-            s.append(
-                f"INSERT INTO {names.akd} SELECT row_no, {i} FROM (SELECT f.row_no, row_number() OVER (PARTITION BY {kc} "
-                f"ORDER BY f.row_no DESC) AS rn FROM {names.fin} f WHERE {_notnull(key['cols'], 'f.')} "
-                f"AND (hashtextextended(ROW({kc})::text, 0) & 2147483647) % {slices} = {sl} "
-                f"AND NOT EXISTS (SELECT 1 FROM {names.akd} d WHERE d.row_no = f.row_no)) w WHERE rn > 1;\n")
-            s.append(mark_sql(f"alternate-key pre-pass {key['name']}: slice {sl + 1}/{slices}"))
-    s.append(f"SELECT '@@AKD@@' || count(*) FROM {names.akd};\n")
-    return "".join(s)
+    return n_all, bounds
 
 
 # -----------------------------------------------------------------------------
@@ -246,9 +219,12 @@ def batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bound
                    f"ORDER BY _row_no DESC) AS rn FROM {stg} WHERE {_notnull(arb['cols'])}) w WHERE rn > 1) l "
                    "WHERE s._row_no = l._row_no",
                    f"key {arb['name']} ({','.join(arb['cols'])})"))
-    # ... and the rows that lose an alternate-key duplicate (decided by the pre-pass over the whole file)
-    for idx, key in enumerate(plan["alt_keys"]):
-        add(superseded(f"DELETE FROM {stg} s USING {names.akd} x WHERE s._row_no = x.row_no AND x.ak = {idx}",
+    # ... and, inside this batch, the older rows of every alternate-key value (last row wins; one key after the other, a loser
+    # of an earlier key no longer takes part in the next). Rows of OTHER batches are handled by the probe against the table below.
+    for key in plan["alt_keys"]:
+        add(superseded(f"DELETE FROM {stg} s USING (SELECT _row_no FROM (SELECT _row_no, row_number() OVER (PARTITION BY "
+                       f"{_key(key['cols'])} ORDER BY _row_no DESC) AS rn FROM {stg} WHERE {_notnull(key['cols'])}) w WHERE rn > 1) l "
+                       "WHERE s._row_no = l._row_no",
                        f"key {key['name']} ({','.join(key['cols'])})"))
     mark("duplicates inside the file")
 
@@ -370,18 +346,11 @@ def run_delta_load(*, uri, schema, table, header_cols, meta, plan, trigger_mode,
         if res.returncode != 0:
             res.stdout = phase1_out + (res.stdout or "")
             return stop(res)
-        n_all, n_fin, bounds = parse_prepare(res.stdout)
+        n_all, bounds = parse_prepare(res.stdout)
         total = len(bounds) + 1
-        log.info(f"{label}: {n_all:,} rows staged; {total} batch(es)" + (f"; {n_fin:,} distinct keys" if n_fin is not None else ""))
+        log.info(f"{label}: {n_all:,} rows staged; {total} batch(es)")
 
-        if plan["alt_keys"] and n_fin:
-            slices = max(1, -(-n_fin // batch_rows))
-            res = run(alt_prepass_sql(plan, names, slices, work_mem), "alternate-key pre-pass")
-            if res.returncode != 0:
-                return stop(res)
-            log.info(f"{label}: alternate-key pre-pass done - {next((l[7:] for l in res.stdout.splitlines() if l.startswith('@@AKD@@')), '0')} "
-                     f"row(s) lose an alternate-key duplicate")
-
+        t_batches, rows_done = time.time(), 0
         for i in range(total):
             res = run(batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem), f"batch {i + 1}/{total}")
             if res.returncode != 0:
@@ -392,6 +361,8 @@ def run_delta_load(*, uri, schema, table, header_cols, meta, plan, trigger_mode,
             log.info(f"{label}: batch {i + 1}/{total} committed - {c.get('bin', 0):,} rows: {c.get('inserted', 0):,} inserted, "
                      f"{c.get('updated', 0):,} updated, {c.get('unchanged', 0):,} unchanged, {c.get('rejected', 0):,} rejected, "
                      f"{c.get('dup', 0):,} superseded/duplicate")
+            rows_done += c.get("bin", 0)
+            log.info(f"{label}: {eta_text(i + 1, total, time.time() - t_batches, rows_done, n_all)}")
 
         res = run(finish_sql(schema, table, uri, names, max_rejects, log_sql), "finish")
         if res.returncode != 0:

@@ -116,14 +116,26 @@ def test_composite_text_key_across_batches(gz_file):
 
 
 # ----------------------------------------------------------------------------- alternate keys
-def test_alternate_key_losers_are_decided_over_the_whole_file_not_per_batch(gz_file):
-    # id 1 and id 12 share code A (different batches, last row wins); id 5 moves from code B to C and id 6 takes B (no clash: the
-    # last version of 5 is C); id 8 and id 2 both want code D inside the same batch.
-    body = ("id,code,v\n1,A,x\n2,D,x\n3,E,x\n4,F,x\n5,B,x\n6,G,x\n7,H,x\n8,I,x\n9,J,x\n10,K,x\n11,L,x\n12,A,x\n"
-            "5,C,y\n6,B,y\n8,D,y\n")
+def test_alternate_key_duplicates_inside_a_batch_follow_last_row_wins(gz_file):
+    # keys 1-4, 5-8 and 9-12 are the three batches: ids 6 and 7 want code Z in the same batch (7 is later and wins); id 5 moves from
+    # code B to C and id 4 then takes B (inside different batches, no clash because the last version of 5 is C)
+    body = ("id,code,v\n1,A,x\n2,D,x\n3,E,x\n4,F,x\n5,B,x\n6,Z,x\n7,Z,x\n8,I,x\n9,J,x\n10,K,x\n11,L,x\n12,M,x\n"
+            "5,C,y\n8,N,y\n")
     a, b = _same(gz_file, "id int primary key, code text unique, v text", body)
     assert b.duplicates >= 3
-    assert _q("SELECT string_agg(id::text, ',' ORDER BY id) FROM ds.delta WHERE code = 'A'") == "12"
+    assert _q("SELECT string_agg(id::text, ',' ORDER BY id) FROM ds.delta WHERE code = 'Z'") == "7"
+
+
+def test_alternate_key_clash_between_two_batches_rejects_the_later_row(gz_file):
+    # id 1 (first batch) and id 12 (last batch) share code A. The batch of id 1 is already committed when id 12 comes, so id 12 is
+    # rejected ALT_KEY_CONFLICT (a single transaction would let the later row win - SWEEP_DELTA_BATCH_ROWS=0 does that)
+    _t("ds", "delta", "id int primary key, code text unique, v text")
+    body = "id,code,v\n1,A,x\n2,D,x\n3,E,x\n4,F,x\n5,B,x\n6,G,x\n7,H,x\n8,I,x\n9,J,x\n10,K,x\n11,L,x\n12,A,x\n"
+    b = _delta(gz_file, "b.csv.gz", body, "ds", "delta")
+    assert b.status == "SUCCESS", b.error
+    assert (b.inserted, b.rejected, b.duplicates, b.read) == (11, 1, 0, 12)
+    assert _q("SELECT string_agg(id::text, ',' ORDER BY id) FROM ds.delta WHERE code = 'A'") == "1"
+    assert _q(f"SELECT string_agg(row_no || ':' || reason, ',') FROM {pl.REJECT_TABLE} WHERE target_table = 'delta'") == "12:ALT_KEY_CONFLICT"
 
 
 def test_alternate_key_used_by_a_row_that_is_already_in_the_table_is_rejected_in_every_batch(gz_file):
@@ -142,9 +154,9 @@ def test_alternate_key_used_by_a_row_that_is_already_in_the_table_is_rejected_in
 
 
 def test_two_alternate_keys(gz_file):
-    body = ("id,c1,c2\n1,a,p\n2,b,q\n3,c,r\n4,d,s\n5,e,t\n6,f,u\n7,g,v\n8,h,w\n9,a,x\n10,i,p\n11,j,y\n12,k,z\n")
+    body = ("id,c1,c2\n1,a1,p1\n2,b,q\n3,c,r\n4,d,s\n5,a,p\n6,f,u\n7,g,p\n8,a,w\n9,i,x\n10,j,y\n11,k,z\n12,l,zz\n")
     a, b = _same(gz_file, "id int primary key, c1 text unique, c2 text unique", body)
-    assert b.duplicates == 1                       # id 1 loses c1 'a' to id 9; as a loser it no longer competes for c2 'p' with id 10
+    assert b.duplicates == 1                       # id 5 loses c1 'a' to id 8; as a loser it no longer competes with id 7 for c2 'p'
 
 
 def test_null_in_a_unique_key_column_loads_every_such_row(gz_file):
@@ -326,4 +338,9 @@ def test_batch_predicates_cover_every_key_exactly_once():
 def test_staging_names_are_stable_per_file_and_differ_between_files():
     a, b = d.delta_names("s3://b/x.gz", "s", "t"), d.delta_names("s3://b/x.gz", "s", "t")
     assert a.all == b.all and a.all != d.delta_names("s3://b/y.gz", "s", "t").all
-    assert "sweep_stage" in a.all and a.all in d.cleanup_sql(a) and a.akd in d.cleanup_sql(a)
+    assert "sweep_stage" in a.all and a.all in d.cleanup_sql(a)
+
+
+def test_progress_line_estimates_the_time_left():
+    t = d.eta_text(3, 60, 3 * 660, 15_000_000, 296_150_726)
+    assert "progress 3/60 batches" in t and "5%" in t and "average 11m 00s per batch" in t and "about 10h 27m left" in t

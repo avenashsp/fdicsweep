@@ -1,4 +1,4 @@
-# SWEEP CLI Command Reference - VSAM Migration Track (v5.90)
+# SWEEP CLI Command Reference - VSAM Migration Track (v5.91)
 
 Complete command reference for the **VSAM Migration Track** of the SWEEP Unified Data Migration Framework.
 
@@ -82,7 +82,7 @@ python3 sweep.py vsam run-all --workers 4 --bg
 
 ## 2. VSAM Step-by-Step Command Reference (Steps 01 - 08)
 
-### Primary keys (v5.90): Step 06 `apply-obj` is optional
+### Primary keys (v5.91): Step 06 `apply-obj` is optional
 Steps 03-05 create keyless tables. **Step 06 `apply-obj`** creates the primary keys, only for the tables you choose; Step 07 then loads according to what each table has:
 
 | Table | Step 07 behaviour |

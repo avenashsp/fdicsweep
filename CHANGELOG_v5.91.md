@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.91] - 2026-12-07
+
+### Changed - delta mode (Oracle Step 06): the alternate-key pre-pass is gone
+A real run (296 million rows, 60 batches) showed the pre-pass costing about 3 h 15 min (60 slices of about 3 min 20 s) and finding nothing, after a prepare step of about 30 min that existed only to feed it. Both are removed: no `_fin` / `_akd` tables, no `distinct keys` count, no `alternate-key pre-pass` log lines. The prepare step is now only the index, the staging check and the batch boundaries.
+- **Inside a batch** the last row of every alternate-key value wins (older rows are counted as duplicates / "superseded", one alternate key after the other, as in a normal load).
+- **Between batches:** a row whose alternate key is used by a DIFFERENT row that is already in the table - including a row an earlier batch of the same file committed - is rejected `ALT_KEY_CONFLICT` by the alternate-key probe that every batch already ran. A single transaction would let the later row win; this only differs when the same alternate-key value appears under different primary keys in different batches of one file, and it is a counted, visible reject. `SWEEP_DELTA_BATCH_ROWS=0` gives the exact single-transaction result.
+
+### Added
+- After every batch the log shows `progress N/M batches, X of Y rows (P%); elapsed ..., average ... per batch, about ... left`.
+
+### Internal
+- `StageNames` lost `fin` / `akd`; `parse_prepare` returns `(rows, boundaries)`. Tests: in-batch alternate-key last-row-wins equals the single-transaction result, a clash between two batches is rejected `ALT_KEY_CONFLICT`, two alternate keys inside a batch, progress text.
+
 ## [5.90] - 2026-12-07
 
 ### Added - VSAM Step 06 `apply-obj`: primary keys are a separate, optional step
