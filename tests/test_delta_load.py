@@ -1,6 +1,9 @@
 """5.8.8 delta (batched) load of big keyed files: same result as the single-pass load, committed batches, rerun after a failure."""
 import logging
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +13,7 @@ from oracle import oracle_06_load_data as o6
 from oracle import oracle_06_pipeline as pl
 
 pytestmark = pytest.mark.integration
+ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture(autouse=True)
@@ -104,7 +108,7 @@ def test_the_load_runs_in_several_committed_batches(gz_file, caplog):
     with caplog.at_level(logging.INFO):
         o = _delta(gz_file, "a.csv.gz", body, "d3", "t", batch=4)
     assert o.status == "SUCCESS" and o.inserted == 12
-    committed = [r.getMessage() for r in caplog.records if "committed -" in r.getMessage()]
+    committed = [r.getMessage() for r in caplog.records if "committed (" in r.getMessage()]
     assert len(committed) == 3 and "batch 1/3 committed" in committed[0] and "batch 3/3 committed" in committed[2]
     assert o.path == "staged, delta batches"
 
@@ -344,3 +348,98 @@ def test_staging_names_are_stable_per_file_and_differ_between_files():
 def test_progress_line_estimates_the_time_left():
     t = d.eta_text(3, 60, 3 * 660, 15_000_000, 296_150_726)
     assert "progress 3/60 batches" in t and "5%" in t and "average 11m 00s per batch" in t and "about 10h 27m left" in t
+
+
+# ----------------------------------------------------------------------------- --plain-insert / --skip-batches (5.92)
+BODY12 = "id,code,v\n" + "".join(f"{i},c{i},x{i}\n" for i in range(1, 13))
+DDL_AK = "id int primary key, code text unique, v text"
+
+
+def _modes(o):
+    return dict(p.rsplit(" ", 1) for p in o.batch_modes.split(", ")) if o.batch_modes else {}
+
+
+def test_plain_insert_loads_new_rows_like_the_upsert_path_and_sorts_by_key(gz_file, caplog):
+    import logging
+    caplog.set_level(logging.INFO)
+    _t("ds", "single", DDL_AK)
+    _t("ds", "delta", DDL_AK)
+    a = _single(gz_file, "a.csv.gz", BODY12, "ds", "single")
+    b = _delta(gz_file, "b.csv.gz", BODY12, "ds", "delta", plain_insert=True)
+    assert (a.status, b.status) == ("SUCCESS", "SUCCESS"), b.error
+    assert _counts(b) == _counts(a) and _state("ds", "delta") == _state("ds", "single")
+    assert _modes(b) == {"plain insert": "3"}
+    text = caplog.text
+    assert "plain insert mode" in text and "rows selected and sorted by id" in text and "committed (plain insert)" in text
+    assert _no_stage_tables() == "0"
+
+
+def test_a_batch_with_a_primary_key_clash_falls_back_and_the_next_batch_is_plain_again(gz_file):
+    for n in ("single", "delta"):
+        _t("ds", n, DDL_AK)
+        c.run_psql(f"INSERT INTO ds.{n} VALUES (1, 'c1', 'old'), (2, 'zz', 'old')")        # clash inside the FIRST batch (ids 1-4)
+    a = _single(gz_file, "a.csv.gz", BODY12, "ds", "single")
+    b = _delta(gz_file, "b.csv.gz", BODY12, "ds", "delta", plain_insert=True)
+    assert (a.status, b.status) == ("SUCCESS", "SUCCESS"), b.error
+    assert _counts(b) == _counts(a) and b.updated == 2
+    assert _state("ds", "delta") == _state("ds", "single")
+    assert _modes(b) == {"plain insert": "2", "fallback to probe + upsert": "1"}
+
+
+def test_an_alternate_key_clash_with_a_row_in_the_table_falls_back_and_is_rejected_like_before(gz_file):
+    for n in ("single", "delta"):
+        _t("ds", n, DDL_AK)
+        c.run_psql(f"INSERT INTO ds.{n} VALUES (100, 'c6', 'old')")                          # code c6 is wanted by id 6 (second batch)
+    a = _single(gz_file, "a.csv.gz", BODY12, "ds", "single")
+    b = _delta(gz_file, "b.csv.gz", BODY12, "ds", "delta", plain_insert=True)
+    assert (a.status, b.status) == ("SUCCESS", "SUCCESS"), b.error
+    assert _counts(b) == _counts(a) and b.rejected == 1
+    assert _state("ds", "delta") == _state("ds", "single")
+    assert _modes(b) == {"plain insert": "2", "fallback to probe + upsert": "1"}
+
+
+def test_plain_insert_into_a_partitioned_table_is_sorted_by_the_partition_key(gz_file):
+    ddl = ("id int, day int, v text, primary key (id, day), unique (v, day)) PARTITION BY RANGE (day); "
+           "CREATE TABLE ds.part_pi_1 PARTITION OF ds.pi FOR VALUES FROM (0) TO (10); "
+           "CREATE TABLE ds.part_pi_2 PARTITION OF ds.pi FOR VALUES FROM (10) TO (100")
+    c.run_psql(f"CREATE SCHEMA IF NOT EXISTS ds; DROP TABLE IF EXISTS ds.pi CASCADE; CREATE TABLE ds.pi ({ddl});")
+    assert d.partition_columns("ds", "pi") == ["day"]
+    assert d.insert_order({"arbiter": {"cols": ["id", "day"]}}, ["id", "day", "v"], ["day"]) == ["day", "id"]
+    body = "id,day,v\n" + "".join(f"{i},{i * 7 % 90},v{i}\n" for i in range(1, 13))
+    b = _delta(gz_file, "b.csv.gz", body, "ds", "pi", plain_insert=True)
+    assert b.status == "SUCCESS" and b.inserted == 12, b.error
+    assert _q("SELECT count(*) FROM ds.part_pi_1") != "0" and _q("SELECT count(*) FROM ds.part_pi_2") != "0"
+    assert _modes(b) == {"plain insert": "3"}
+
+
+def test_skip_batches_leaves_the_committed_batches_alone_and_the_counts_reconcile(gz_file):
+    for n in ("single", "delta"):
+        _t("ds", n, DDL_AK)
+    a = _single(gz_file, "a.csv.gz", BODY12, "ds", "single")
+    c.run_psql("INSERT INTO ds.delta SELECT * FROM ds.single WHERE id <= 4")                  # what batch 1 committed in the earlier run
+    b = _delta(gz_file, "b.csv.gz", BODY12, "ds", "delta", plain_insert=True, skip_batches=1)
+    assert b.status == "SUCCESS", b.error
+    assert (b.inserted, b.skipped, b.read) == (8, 4, 12)
+    assert b.read == b.inserted + b.updated + b.unchanged + b.rejected + b.duplicates + b.skipped
+    assert _state("ds", "delta") == _state("ds", "single")
+    assert _modes(b) == {"plain insert": "2", "skipped": "1"}
+
+
+def test_skip_batches_also_works_with_the_upsert_path(gz_file):
+    _t("ds", "delta", DDL_AK)
+    c.run_psql("INSERT INTO ds.delta VALUES (1, 'c1', 'x1'), (2, 'c2', 'x2'), (3, 'c3', 'x3'), (4, 'c4', 'x4')")
+    b = _delta(gz_file, "b.csv.gz", BODY12, "ds", "delta", skip_batches=1)
+    assert b.status == "SUCCESS" and (b.inserted, b.skipped) == (8, 4), b.error
+    assert _q("SELECT count(*) FROM ds.delta") == "12" and _modes(b) == {"probe + upsert": "2", "skipped": "1"}
+
+
+def test_skip_batches_beyond_the_last_batch_fails_and_leaves_nothing(gz_file):
+    _t("ds", "delta", DDL_AK)
+    b = _delta(gz_file, "b.csv.gz", BODY12, "ds", "delta", skip_batches=3)
+    assert b.status == "FAILED" and "only 3 batch" in b.error
+    assert _q("SELECT count(*) FROM ds.delta") == "0" and _no_stage_tables() == "0"
+
+
+def test_the_flags_are_exposed_on_oracle_load_data():
+    out = subprocess.run([sys.executable, "sweep.py", "oracle", "load-data", "--help"], cwd=ROOT, capture_output=True, text=True).stdout
+    assert "--plain-insert" in out and "--skip-batches" in out

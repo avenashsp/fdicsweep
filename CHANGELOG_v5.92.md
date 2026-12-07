@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.92] - 2026-12-07
+
+### Added - `--plain-insert` and `--skip-batches N` (Oracle Step 06, batched loads of big keyed files)
+- **`--plain-insert`** (simple on / off flag; combine with `--tables`): every batch first tries a **plain `INSERT`** of its rows - no alternate-key probe, no `ON CONFLICT`, no per-row comparison. The batch rows are created sorted by the **partition key, then the primary key** (read from the catalog), so the insert fills one partition at a time and adjacent index pages; the log shows `rows selected and sorted by ...`. The unique indexes still protect the table: if a row clashes with an existing row (primary key or alternate key) the database raises a unique violation, **that batch rolls back completely** and runs again through the normal alternate-key probe + upsert path (the log names the constraint); the **next batch tries the plain insert again**. Result, counts and rejects are exactly those of the upsert path; only the speed differs. In-batch last-row-wins still runs first. Files that are not batched ignore the flag (a warning says so).
+- **`--skip-batches N`**: the first N batches are not loaded - they are known to be committed by an earlier run of the same file (same file, same `SWEEP_DELTA_BATCH_ROWS`, hence the same batches). The file is still read and staged; the rows of the skipped batches are counted as `skipped` (extra summary line and report columns `rows_in_skipped_batches`), so `read = inserted + updated + unchanged + rejected + duplicates + skipped` still reconciles. N at or above the number of batches fails the file before anything is loaded. It applies to every batched file of the run: use it with `--filename`.
+- Every committed-batch line names how the batch was loaded (`plain insert`, `fallback to probe + upsert`, `probe + upsert`) and the end of the file prints the batches by mode; the report column `batch_modes` has the same.
+
+### Internal
+- `oracle_06_delta`: `plain_insert_statements`, `partition_columns`, `insert_order`, `skipped_sql`, `batch_sql(plain=..., order=...)`; `LoadOutcome` gained `skipped` and `batch_modes`. Tests: plain insert equals the upsert path and sorts, fallback of only the clashing batch (primary key and alternate key), partitioned target, skip batches (plain and upsert) with reconciled counts, skip beyond the last batch, flags exposed.
+
 ## [5.91] - 2026-12-07
 
 ### Changed - delta mode (Oracle Step 06): the alternate-key pre-pass is gone

@@ -19,6 +19,13 @@ work in committed steps:
                        upsert, COMMIT. A transient failure re-runs only that batch (an upsert is idempotent).
     phase 4  finish    row-count check over all phases, rejects + load_log row, staging dropped.
 
+Two options (both only for batched loads, see oracle_06_load_data --plain-insert / --skip-batches):
+  plain insert   every batch first tries a plain INSERT of its rows, sorted by partition key + primary key (no alternate-key probe,
+                 no ON CONFLICT). A unique violation rolls that batch back and re-runs THAT batch through the probe + upsert path;
+                 the next batch tries the plain insert again.
+  skip batches   the first N batches are not loaded: they are known to be committed by an earlier run of this file (their rows
+                 are counted as `skipped` so the row counts still reconcile).
+
 The file counts as loaded only after phase 4. A failure in phase 3 leaves the batches that already committed in the target
 (re-running the file reloads it from the start; the result is the same). Rows read = inserted + updated + unchanged +
 rejected + duplicates, as for every other load.
@@ -27,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import time
 
 from sweep_common import lit, q, run_load_with_retries, run_psql, run_psql_script_stream, stall_seconds, log_stall
@@ -161,6 +169,49 @@ def parse_prepare(stdout):
 
 
 # -----------------------------------------------------------------------------
+# plain insert / skipped batches
+# -----------------------------------------------------------------------------
+def partition_columns(schema, table):
+    """Plain columns of the partition key of the target (none when it is not partitioned)."""
+    out = run_psql(f"SELECT coalesce(string_agg(a.attname, ',' ORDER BY k.ord), '') FROM pg_partitioned_table p "
+                   f"CROSS JOIN LATERAL unnest(p.partattrs::int2[]) WITH ORDINALITY k(attnum, ord) "
+                   f"JOIN pg_attribute a ON a.attrelid = p.partrelid AND a.attnum = k.attnum "
+                   f"WHERE p.partrelid = to_regclass({lit(q(schema) + '.' + q(table))})", tuples_only=True, unaligned=True)
+    return [c for c in (out or "").strip().split(",") if c]
+
+
+def insert_order(plan, header_cols, part_cols):
+    """Rows go in by partition key, then primary key: one partition at a time, adjacent index pages."""
+    order = [c for c in part_cols if c in header_cols]
+    return order + [c for c in plan["arbiter"]["cols"] if c in header_cols and c not in order]
+
+
+def plain_insert_statements(tgt, header_cols, identity, stg, sfx):
+    """Plain INSERT of the (already sorted, already de-duplicated) batch rows and the counters the upsert path would write."""
+    head = ", ".join(q(c) for c in header_cols)
+    return [f"WITH ins AS (INSERT INTO {tgt} AS t ({head})" + (" OVERRIDING SYSTEM VALUE" if identity else "") +
+            f" SELECT {head} FROM {stg} RETURNING 1) INSERT INTO _c SELECT 'inserted{sfx}', count(*) FROM ins "
+            f"UNION ALL SELECT 'updated{sfx}', 0;\n",
+            f"INSERT INTO _c SELECT 'unchanged{sfx}', (SELECT n FROM _c WHERE k = 'staged{sfx}') - "
+            f"(SELECT sum(n) FROM _c WHERE k IN ('inserted{sfx}', 'updated{sfx}'));\n"]
+
+
+def skipped_predicate(plan, meta, bounds, skip):
+    """WHERE condition selecting the first `skip` batches (NULL-key rows belong to the first batch)."""
+    kc = plan["arbiter"]["cols"]
+    vals = ", ".join(f"{lit(v)}::{meta['columns'][c]['type']}" for c, v in zip(kc, bounds[skip - 1]))
+    return f"(NOT ({_notnull(kc)}) OR ({_key(kc)}) < ({vals}))"
+
+
+def skipped_sql(plan, meta, bounds, skip, names):
+    """Counts the rows of the skipped batches; they are reported as `skipped` (counted as batch input, so the check holds)."""
+    n = names.cnt
+    pred = skipped_predicate(plan, meta, bounds, skip)
+    return (_HEADER + f"INSERT INTO {n} SELECT 'skipped', count(*) FROM {names.all} WHERE {pred};\n"
+            f"INSERT INTO {n} SELECT 'bin|skipped', n FROM {n} WHERE k = 'skipped';\n")
+
+
+# -----------------------------------------------------------------------------
 # phase 3: one transaction per batch
 # -----------------------------------------------------------------------------
 def batch_predicate(plan, meta, bounds, i):
@@ -181,9 +232,10 @@ def batch_predicate(plan, meta, bounds, i):
     return cond
 
 
-def batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem):
+def batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem, plain=False, order=()):
     """
     One batch: the rows of its key range -> last version per key -> alternate keys -> upsert -> counters -> COMMIT.
+    plain=True: the batch rows are sorted by `order` and inserted with a plain INSERT (no alternate-key probe, no ON CONFLICT).
     Counters / rejects are written to the committed tables inside the same transaction, so a rolled-back batch leaves none.
     """
     b = i + 1
@@ -202,10 +254,11 @@ def batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bound
     add(_HEADER + "BEGIN;\n" + off + f"SET LOCAL work_mem = '{work_mem}';\n" + MARK_SQL)
     add("CREATE TEMP TABLE _c (k text PRIMARY KEY, n bigint NOT NULL DEFAULT 0) ON COMMIT DROP;\n"
         "CREATE TEMP TABLE _rej (row_no bigint, reason text, detail text, row_data jsonb) ON COMMIT DROP;\n")
-    add(f"{head} {stg}{tail} AS SELECT * FROM {names.all} WHERE {batch_predicate(plan, meta, bounds, i)};\n"
+    sort = (" ORDER BY " + ", ".join(q(c) for c in order)) if plain and order else ""
+    add(f"{head} {stg}{tail} AS SELECT * FROM {names.all} WHERE {batch_predicate(plan, meta, bounds, i)}{sort};\n"
         f"INSERT INTO _c SELECT 'bin{sfx}', count(*) FROM {stg};\n"
         f"ANALYZE {stg};\n")
-    mark("rows selected")
+    mark("rows selected" + (" and sorted by " + ", ".join(order) if sort else ""))
 
     def superseded(delete_sql, detail):
         # the rows are counted; only a sample keeps its data (a delta can supersede millions of rows)
@@ -228,8 +281,8 @@ def batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bound
                        f"key {key['name']} ({','.join(key['cols'])})"))
     mark("duplicates inside the file")
 
-    # alternate keys already used by a DIFFERENT row of the table
-    if plan["alt_keys"]:
+    # alternate keys already used by a DIFFERENT row of the table (a plain insert has no probe: the unique indexes decide)
+    if plan["alt_keys"] and not plain:
         a_cols = arb["cols"]
         add(probe_guard_begin())
         for key in plan["alt_keys"]:
@@ -247,11 +300,12 @@ def batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bound
         f"INSERT INTO _c SELECT 'dup{sfx}', count(DISTINCT row_no) FROM _rej WHERE reason = 'DUP_IN_FILE';\n"
         "INSERT INTO _c SELECT 'dupkey|' || detail || '" + sfx + "', count(DISTINCT row_no) FROM _rej WHERE reason = 'DUP_IN_FILE' GROUP BY detail;\n"
         f"INSERT INTO _c SELECT 'staged{sfx}', count(*) FROM {stg};\n")
-    for stmt in upsert_statements(tgt, header_cols, cols, arb, plan["present"], plan["identity"], stg=stg, sfx=sfx,
-                                  existing=names.existing, names=names):
+    for stmt in (plain_insert_statements(tgt, header_cols, plan["identity"], stg, sfx) if plain else
+                 upsert_statements(tgt, header_cols, cols, arb, plan["present"], plan["identity"], stg=stg, sfx=sfx,
+                                   existing=names.existing, names=names)):
         add(stmt)
     add(f"DROP TABLE {stg};\n")
-    mark("upsert")
+    mark("plain insert" if plain else "upsert")
     add(f"INSERT INTO {names.cnt} SELECT k, n FROM _c;\n"
         f"INSERT INTO {names.rejp} SELECT * FROM _rej WHERE reason <> 'DUP_IN_FILE';\n"
         f"INSERT INTO {names.rejp} SELECT * FROM _rej WHERE reason = 'DUP_IN_FILE' ORDER BY row_no LIMIT {DUP_SAMPLE_PER_BATCH};\n")
@@ -280,9 +334,9 @@ def finish_sql(schema, table, uri, names, max_rejects, log_sql):
     return (_HEADER + "BEGIN;\n"
             "DO $$ DECLARE raw_n bigint; acc bigint; b_in bigint; t_all bigint; BEGIN "
             f"SELECT sum(n) INTO raw_n FROM {cnt} WHERE split_part(k, '|', 1) = 'raw'; "
-            f"SELECT sum(n) INTO acc FROM {cnt} WHERE split_part(k, '|', 1) IN ('inserted', 'updated', 'unchanged', 'rejected', 'dup'); "
+            f"SELECT sum(n) INTO acc FROM {cnt} WHERE split_part(k, '|', 1) IN ('inserted', 'updated', 'unchanged', 'rejected', 'dup', 'skipped'); "
             "IF raw_n IS DISTINCT FROM acc THEN RAISE EXCEPTION 'Row count check failed: % rows read but % accounted for "
-            "(inserted + updated + unchanged + rejected + duplicates)', raw_n, acc; END IF; "
+            "(inserted + updated + unchanged + rejected + duplicates + skipped)', raw_n, acc; END IF; "
             f"SELECT coalesce(sum(n), 0) INTO b_in FROM {cnt} WHERE split_part(k, '|', 1) = 'bin'; "
             f"SELECT coalesce(sum(n), 0) INTO t_all FROM {cnt} WHERE split_part(k, '|', 1) = 'toall'; "
             "IF b_in <> t_all THEN RAISE EXCEPTION 'Batch check failed: % staged rows but % reached a batch', t_all, b_in; END IF; END $$;\n"
@@ -297,7 +351,7 @@ def finish_sql(schema, table, uri, names, max_rejects, log_sql):
 # the orchestrator
 # -----------------------------------------------------------------------------
 def run_delta_load(*, uri, schema, table, header_cols, meta, plan, trigger_mode, max_rejects, log_sql, argv, chunk_rows,
-                   batch_rows, options, label, log, on_chunk=None, work_mem=None):
+                   batch_rows, options, label, log, on_chunk=None, work_mem=None, plain_insert=False, skip_batches=0):
     """
     Runs the four phases (see the module docstring). Returns the CompletedProcess of the step that ended the load: the finishing
     script on success (its stdout carries the counts / reject echo), otherwise the step that failed (stderr gets a note about the
@@ -350,25 +404,60 @@ def run_delta_load(*, uri, schema, table, header_cols, meta, plan, trigger_mode,
         total = len(bounds) + 1
         log.info(f"{label}: {n_all:,} rows staged; {total} batch(es)")
 
+        order = ()
+        if plain_insert:
+            order = insert_order(plan, header_cols, partition_columns(schema, table))
+            log.info(f"{label}: plain insert mode - every batch tries a plain INSERT sorted by {', '.join(order)}; only a batch that "
+                     f"hits a unique violation re-runs through the alternate-key probe + upsert")
+        n_skip = 0
+        if skip_batches:
+            if skip_batches >= total:
+                return stop(subprocess.CompletedProcess([], 1, "", f"--skip-batches {skip_batches}: the file has only {total} batch(es) "
+                                                               f"(of {batch_rows:,} rows); nothing would be left to load"))
+            res = run(skipped_sql(plan, meta, bounds, skip_batches, names), "count skipped batches")
+            if res.returncode != 0:
+                return stop(res)
+            n_skip = int(run_psql(f"SELECT n FROM {names.cnt} WHERE k = 'skipped'", tuples_only=True, unaligned=True) or 0)
+            log.info(f"{label}: skipping batches 1-{skip_batches} of {total} ({n_skip:,} rows): assumed committed by an earlier run of "
+                     f"this file, not loaded and not checked again")
+
+        modes = {"plain insert": 0, "fallback to probe + upsert": 0, "probe + upsert": 0}
         t_batches, rows_done = time.time(), 0
-        for i in range(total):
-            res = run(batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem), f"batch {i + 1}/{total}")
+        for i in range(skip_batches, total):
+            how = "probe + upsert"
+            res = None
+            if plain_insert:
+                res = run(batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem,
+                                    plain=True, order=order), f"batch {i + 1}/{total} (plain insert)")
+                how = "plain insert"
+                if res.returncode != 0 and "violates unique constraint" in (res.stderr or ""):
+                    m = re.search(r'violates unique constraint "([^"]+)"', res.stderr)
+                    log.warning(f"{label}: batch {i + 1}/{total}: plain insert hit a unique violation"
+                                f"{' on ' + m.group(1) if m else ''}; the batch was rolled back and runs again through the "
+                                f"alternate-key probe + upsert")
+                    res, how = None, "fallback to probe + upsert"
+            if res is None:
+                res = run(batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem),
+                          f"batch {i + 1}/{total}")
             if res.returncode != 0:
                 note = (f"Delta load stopped in batch {i + 1} of {total}: {i} batch(es) are already committed in {schema}.{table}; "
                         f"the file is not marked as loaded - load it again to reload it from the start (upserts are idempotent).")
                 return stop(res, note)
             c = parse_output(res.stdout)[0]
-            log.info(f"{label}: batch {i + 1}/{total} committed - {c.get('bin', 0):,} rows: {c.get('inserted', 0):,} inserted, "
+            modes[how] += 1
+            log.info(f"{label}: batch {i + 1}/{total} committed ({how}) - {c.get('bin', 0):,} rows: {c.get('inserted', 0):,} inserted, "
                      f"{c.get('updated', 0):,} updated, {c.get('unchanged', 0):,} unchanged, {c.get('rejected', 0):,} rejected, "
                      f"{c.get('dup', 0):,} superseded/duplicate")
             rows_done += c.get("bin", 0)
-            log.info(f"{label}: {eta_text(i + 1, total, time.time() - t_batches, rows_done, n_all)}")
+            log.info(f"{label}: {eta_text(i + 1 - skip_batches, total - skip_batches, time.time() - t_batches, rows_done, n_all - n_skip if skip_batches else n_all)}")
 
         res = run(finish_sql(schema, table, uri, names, max_rejects, log_sql), "finish")
         if res.returncode != 0:
             return stop(res, f"All {total} batch(es) are committed in {schema}.{table}, but the final check failed; the file is not "
                              f"marked as loaded - load it again.")
         res.batches = total
+        res.batch_modes = {**{k: v for k, v in modes.items() if v}, **({"skipped": skip_batches} if skip_batches else {})}
+        log.info(f"{label}: batches by mode - " + ", ".join(f"{k}: {v}" for k, v in res.batch_modes.items()))
         return res
     except BaseException:
         drop_staging()
