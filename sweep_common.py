@@ -19,7 +19,7 @@ from pathlib import Path
 
 from sweep_platform import make_symlink, group_popen_kwargs, kill_process_group
 
-__version__ = "5.93"
+__version__ = "5.94"
 
 def get_next_version(current_ver: str) -> str:
     """
@@ -98,13 +98,7 @@ LOGS_DIR = ORACLE_LOGS_DIR
 PRE_LOAD_DIR = ORACLE_PRE_LOAD_DIR
 POST_LOAD_DIR = ORACLE_POST_LOAD_DIR
 
-SWEEP_META_SQL = (
-    ORACLE_INPUTS_DIR / "sweep_meta.sql"
-    if (ORACLE_INPUTS_DIR / "sweep_meta.sql").exists()
-    else VSAM_INPUTS_DIR / "sweep_meta.sql"
-    if (VSAM_INPUTS_DIR / "sweep_meta.sql").exists()
-    else BASE_DIR / "sweep_meta.sql"
-)
+SWEEP_META_SQL = BASE_DIR / "sweep_meta.sql"      # the one control schema script, in the root folder (both tracks)
 
 # Standard Metadata CSV File Paths for Oracle
 META_TABLES_CSV = ORACLE_META_DIR / "oracle_01_metadata_tables.csv"
@@ -157,6 +151,36 @@ def parse_env_line(line):
     if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
         val = val[1:-1]
     return (key, val) if key else None
+
+
+ENV_HIDDEN_PREFIXES = ("PG", "AWS_")                       # database and AWS settings are not listed by `sweep.py check`
+ENV_HIDDEN_NAMES = {"ORACLE_S3_BUCKET", "VSAM_S3_BUCKET", "S3_BUCKET"}
+ENV_SECRET_WORDS = ("PASSWORD", "SECRET", "TOKEN", "CREDENTIAL")
+
+
+def env_file_settings(filepath=None):
+    """
+    (path of the env file in use or None, [(name, value in the file, value in force, '(shell)' when the shell overrides it)]),
+    for every variable of the env file except the PostgreSQL (PG*) and AWS ones (AWS_*, the S3 buckets). Names that look like
+    a secret (PASSWORD / SECRET / TOKEN / CREDENTIAL) show **** instead of the value.
+    """
+    for p in [filepath] + [BASE_DIR / n for n in ENV_FILE_NAMES]:
+        if p and Path(p).exists():
+            break
+    else:
+        return None, []
+    out = []
+    with open(p, "r", encoding="utf-8") as f:
+        for raw in f:
+            kv = parse_env_line(raw)
+            if not kv or kv[0].upper().startswith(ENV_HIDDEN_PREFIXES) or kv[0].upper() in ENV_HIDDEN_NAMES:
+                continue
+            name, val = kv
+            now = os.environ.get(name, val)
+            if any(w in name.upper() for w in ENV_SECRET_WORDS):
+                val, now = "****", "****"
+            out.append((name, val, now, "(shell)" if now != val else ""))
+    return Path(p), out
 
 
 def load_env_file(filepath=None):

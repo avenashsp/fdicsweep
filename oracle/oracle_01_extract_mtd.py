@@ -116,7 +116,8 @@ def parse_column_def(item):
     if not m:
         return None
     name, rest = m.group(1).upper(), m.group(2)
-    t = re.match(r'([A-Za-z][\w$#]*)\s*(?:\(([^)]*)\))?(.*)$', rest, re.S)
+    # the type may be quoted and schema-qualified: "SYS"."XMLTYPE", SYS.XMLTYPE (only the last part is the type)
+    t = re.match(r'(?:"?[\w$#]+"?\s*\.\s*)?"?([A-Za-z][\w$#]*)"?\s*(?:\(([^)]*)\))?(.*)$', rest, re.S)
     if not t:
         return None
     dtype, args, tail = t.group(1).upper(), t.group(2), t.group(3)
@@ -173,13 +174,26 @@ def parse_column_def(item):
     else:
         gen = "VIRTUAL" if ("VIRTUAL" in up or "GENERATED ALWAYS AS" in up) else ""
 
+    # inline constraints of the column: [CONSTRAINT n] PRIMARY KEY | UNIQUE | REFERENCES t (c) | [CONSTRAINT n] NOT NULL
+    ident = r'"?([\w$#]+)"?'
+    inline = []
+    for kind, pat in (("P", rf'(?:CONSTRAINT\s+{ident}\s+)?PRIMARY\s+KEY\b'),
+                      ("U", rf'(?:CONSTRAINT\s+{ident}\s+)?UNIQUE\b(?!\s*\()'),
+                      ("R", rf'(?:CONSTRAINT\s+{ident}\s+)?REFERENCES\s+(?:{ident}\s*\.\s*)?{ident}\s*(\([^)]*\))?')):
+        m_in = re.search(pat, tail, re.I)
+        if m_in:
+            inline.append((kind, m_in))
+    nn_m = re.search(rf'(?:CONSTRAINT\s+{ident}\s+)?NOT\s+NULL\b', tail, re.I)
+
     return {
+        "inline": inline,
+        "nn_name": (nn_m.group(1) or "").upper() if nn_m else "",
         "column_name": name,
         "data_type": dtype,
         "data_length": length,
         "data_precision": prec,
         "data_scale": scale,
-        "nullable": "N" if "NOT NULL" in up else "Y",
+        "nullable": "N" if ("NOT NULL" in up or re.search(r"\bPRIMARY\s+KEY\b", up)) else "Y",
         "default_expr": dm.group(1).strip() if dm else "",
         "generated": gen,
         "is_identity": is_identity,
@@ -452,12 +466,37 @@ def parse_table_ddl(text, default_owner="", source_file=""):
         col = parse_column_def(item)
         if col:
             inline_cols.append(col)
+        else:
+            logger.warning(f"{owner}.{table}: column definition not understood, the column is NOT extracted: {' '.join(item.split())[:120]}")
 
     pinfo = parse_partitions_clause(tail)
     is_part = "Y" if pinfo else "N"
     is_temp = "Y" if "TEMPORARY" in m_tbl.group(1).upper() else "N"
 
+    # inline (column level) constraints become the same entries as the table level ones
+    not_null_cons = []
+    for c in inline_cols:
+        cn_name = c["column_name"]
+        for kind, m_in in c["inline"]:
+            if kind == "P":
+                inline_cons.append({"constraint_name": (m_in.group(1) or "").upper(), "ctype": "P", "columns": cn_name,
+                                    "ref_owner": "", "ref_table": "", "ref_columns": ""})
+            elif kind == "U":
+                inline_cons.append({"constraint_name": (m_in.group(1) or "").upper(), "ctype": "U", "columns": cn_name,
+                                    "ref_owner": "", "ref_table": "", "ref_columns": ""})
+            else:
+                ref_cols, _ = clean_idents(m_in.group(4)[1:-1]) if m_in.group(4) else ([], False)
+                inline_cons.append({"constraint_name": (m_in.group(1) or "").upper(), "ctype": "R", "columns": cn_name,
+                                    "ref_owner": (m_in.group(2) or "").upper(), "ref_table": m_in.group(3).upper(),
+                                    "ref_columns": ";".join(ref_cols)})
+        if c["nullable"] == "N" and c.get("is_identity") != "Y" and not any(k == "P" for k, _ in c["inline"]):
+            not_null_cons.append({"constraint_name": c["nn_name"] or f"NN_{table}_{cn_name}", "ctype": "NOT_NULL", "columns": cn_name,
+                                  "ref_owner": "", "ref_table": "", "ref_columns": ""})
+
     pk_cols = {col for cn in inline_cons if cn["ctype"] == "P" for col in cn["columns"].split(";") if col}
+    # a NOT NULL column of a table level primary key needs no separate SET NOT NULL either
+    not_null_cons = [n for n in not_null_cons if n["columns"] not in pk_cols]
+    inline_cons += not_null_cons
 
     cols_list = []
     for idx, c in enumerate(inline_cols, 1):
@@ -470,7 +509,7 @@ def parse_table_ddl(text, default_owner="", source_file=""):
             "data_length": c["data_length"],
             "data_precision": c["data_precision"],
             "data_scale": c["data_scale"],
-            "nullable": c["nullable"],
+            "nullable": "N" if c["column_name"] in pk_cols else c["nullable"],
             "is_pk": "Y" if c["column_name"] in pk_cols else "N",
             "is_identity": c.get("is_identity", "N"),
             "identity_options": c.get("identity_options", ""),

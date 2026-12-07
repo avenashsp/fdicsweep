@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [5.94] - 2026-12-07
+
+### Added / Changed
+- **`sweep.py check` lists the env file's variables.** A new block shows every variable of `sweep.env` (or `sweep_env.sh`, `qa.env`, `.env`) with the value in force; `(shell)` marks a value your shell overrides. The database (`PG*`) and AWS settings (`AWS_*`, `ORACLE_S3_BUCKET`, `VSAM_S3_BUCKET`) are left out; a name containing `PASSWORD`, `SECRET`, `TOKEN` or `CREDENTIAL` shows `****`.
+- **One `sweep_meta.sql`, in the root folder.** The two identical copies in `oracle/inputs/` and `vsam/inputs/` are replaced by `sweep_meta.sql` next to `sweep.py`; both tracks' Step 05 and `check` use it. The old "skip sweep_meta.sql" name filter of Steps 01 / 04 is gone.
+- **VSAM keys come from the `pkey` column of `copybook_mapping`** (`vsam_master_mapping.xlsx`): the key fields of the copybook, separated by comma, semicolon or `+`. A blank `pkey` means no copybook or no key in it: the table is keyless. The `korg_overrides` sheet still wins when it has a key. Removed: the copybook KEY/KEM group as a key source, the `KORG_SHEET` key fallback, and the unique-column candidate discovery of Steps 02 / 03 (`candidate key (not applied)`, `KEY_CANDIDATE_NOT_APPLIED`, `candidate_key_columns`, the `--rows` flag of `vsam inventory`). If the sheet has no `pkey` column, a warning is logged and no table gets a copybook key. `vsam_master_mapping.xlsx` in the repo now has an empty `pkey` column.
+- **Oracle DDL parser (Step 01):**
+  - a column type that is quoted and schema-qualified (`"SYS"."XMLTYPE"`, `SYS.XMLTYPE`) is read (the column used to be dropped, or typed `SYS`);
+  - inline `PRIMARY KEY`, `UNIQUE` and `REFERENCES` on a column become constraints (a primary key column is `NOT NULL`, `is_pk = Y`);
+  - inline `NOT NULL` (also `CONSTRAINT name NOT NULL`) becomes a `NOT_NULL` entry, applied as `SET NOT NULL` by `load-obj --stage alter` after the load (not for identity or primary key columns);
+  - a column definition the parser cannot read is now logged as a warning instead of being dropped silently.
+- Tests: `tests/test_ddl_parser_inline.py`, `tests/test_check_env.py`; the VSAM tests set `pkey` in the copy of the workbook.
+
+### Packaging
+- The hand-over package leaves out the `inputs/` folders.
+
 ## [5.93] - 2026-12-07
 
 ### Changed - `--plain-insert`: a clash no longer rolls the batch back

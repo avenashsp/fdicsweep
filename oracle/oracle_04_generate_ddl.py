@@ -185,12 +185,12 @@ def extract_views_and_triggers_from_dump(dump_file=None):
             candidates = [f for f in (list(ORACLE_DUMP_DIR.glob("*.sql")) +
                                      list(ORACLE_DUMP_DIR.glob("*.ddl")) +
                                      list(ORACLE_DUMP_DIR.glob("*.txt")))
-                          if f.is_file() and f.name.lower() != "sweep_meta.sql"]
+                          if f.is_file()]
         if not candidates and ORACLE_INPUTS_DIR.exists():
             candidates = [f for f in (list(ORACLE_INPUTS_DIR.glob("*.sql")) +
                                      list(ORACLE_INPUTS_DIR.glob("*.ddl")) +
                                      list(ORACLE_INPUTS_DIR.glob("*.txt")))
-                          if f.is_file() and f.name.lower() != "sweep_meta.sql"]
+                          if f.is_file()]
         if not candidates:
             return {}, {}
         target_sql = candidates[0]

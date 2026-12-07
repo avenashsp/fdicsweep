@@ -39,7 +39,7 @@ def pg_db(pg_available, monkeypatch):
     name = f"sweep_test_{uuid.uuid4().hex[:10]}"
     sweep_common.run_psql(f'CREATE DATABASE "{name}"', dbname="postgres")
     monkeypatch.setattr(sweep_common, "PGDATABASE", name)
-    meta = ROOT / "oracle" / "inputs" / "sweep_meta.sql"
+    meta = ROOT / "sweep_meta.sql"
     sweep_common.run_psql(meta, is_file=True)
     try:
         yield name

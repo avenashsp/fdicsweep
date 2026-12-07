@@ -60,4 +60,4 @@ def test_a_file_without_a_copybook_gets_text_columns_and_no_key(tmp_path):
     res = profile_source("AGILETIC|NOCB", [{"full_path": str(f), "s3_filename": f.name}], [], ["bcs"], [], force_pk=True)
     types = {c_["col_name"]: c_["sql_type"] for c_ in res["columns"]}
     assert types == {"id": "text", "amount": "text", "close_date": "text"}
-    assert res["pk_cols"] == [] and not res["pk_valid"] and res.get("candidate_pk_cols")
+    assert res["pk_cols"] == [] and not res["pk_valid"] and not res.get("candidate_pk_cols")

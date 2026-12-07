@@ -99,6 +99,32 @@ def ref_tables():
     return dict(schemas), korg
 
 
+def copybook_pkey_map():
+    """
+    {COPYBOOK (upper case, no extension): [primary key columns]} from the `pkey` column of the `copybook_mapping` sheet of
+    vsam_master_mapping.xlsx. Names are separated by comma, semicolon or +. A blank `pkey` means the file has no copybook or
+    its copybook has no key: the table is keyless. The key is never detected from the copybook text or the data.
+    """
+    out = {}
+    if not MASTER_MAPPING_FILE.exists():
+        return out
+    try:
+        df = read_excel_safe(MASTER_MAPPING_FILE, sheet_name="copybook_mapping", dtype=str).fillna("")
+    except FILE_READ_ERRORS as exc:
+        logger.warning(f"Could not read copybook_mapping from {MASTER_MAPPING_FILE}: {exc}")
+        return out
+    if "pkey" not in {str(c).strip().lower() for c in df.columns}:
+        logger.warning(f"copybook_mapping in {MASTER_MAPPING_FILE.name} has no 'pkey' column: no table gets a key from the copybook")
+        return out
+    df.columns = [str(c).strip().lower() for c in df.columns]
+    for _, r in df.iterrows():
+        cb = re.sub(r"\.[A-Za-z0-9]+$", "", str(r.get("copybook", "")).strip()).upper()
+        cols = [norm_col(c.strip()) for c in re.split(r"[,;+]", str(r.get("pkey", ""))) if c.strip() and c.strip().lower() not in ("nan", "none", "null")]
+        if cb and cols and cb not in out:
+            out[cb] = cols
+    return out
+
+
 def get_korg_override_pkey(source_company: str = "", source_filename: str = "", s3_filename: str = "") -> list:
     """
     Looks up primary key override in the 'korg_overrides' sheet of vsam_master_overrides.xlsx.

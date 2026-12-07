@@ -215,6 +215,14 @@ def cmd_check(args):
         print(fmt_line("AWS CLI Check", "SKIPPED (No S3 bucket configured)"))
     print()
 
+    # 3b. Exported variables of the env file (the database and AWS ones are not listed)
+    from sweep_common import env_file_settings
+    env_path, env_vars = env_file_settings()
+    print(fmt_line("Environment file", str(env_path) if env_path else "NOT FOUND (sweep.env)"))
+    for name, _file_val, now, flag in env_vars:
+        print(f"    {name}={now}" + (f"  {flag}" if flag else ""))
+    print()
+
     # 4. Folder Structure & Recursive Input File Checks
     print(fmt_line("Workstation Dirs", str(BASE_DIR)))
 
@@ -234,22 +242,21 @@ def cmd_check(args):
                 return p, True
         return None, False
 
+    # The control schema script is one file in the root folder (both tracks)
+    from sweep_common import SWEEP_META_SQL
+    print(fmt_line("sweep_meta.sql", "AVAILABLE (" + str(SWEEP_META_SQL) + ")" if SWEEP_META_SQL.exists()
+                   else "MISSING (expected in the root folder: " + str(SWEEP_META_SQL) + ")"))
+    check_ok = check_ok and SWEEP_META_SQL.exists()
+
     # Check oracle/inputs and subfolders
     oracle_items = []
     oracle_all_ok = True
-
-    p_meta, ok_meta = find_file_in_tree(ORACLE_INPUTS_DIR, "sweep_meta.sql")
-    if ok_meta:
-        oracle_items.append("    - sweep_meta.sql")
-    else:
-        oracle_items.append("    - sweep_meta.sql - MISSING (not found in oracle/inputs or subfolders)")
-        oracle_all_ok = False
 
     p_ddl, ok_ddl = find_file_in_tree(ORACLE_INPUTS_DIR, "oracle_master_ddl.sql")
     if not ok_ddl:
         for ext in ("*.sql", "*.ddl"):
             for f in ORACLE_INPUTS_DIR.rglob(ext):
-                if f.is_file() and f.name.lower() != "sweep_meta.sql":
+                if f.is_file():
                     p_ddl, ok_ddl = f, True
                     break
             if ok_ddl:
@@ -269,13 +276,6 @@ def cmd_check(args):
     # Check vsam/inputs and subfolders
     vsam_items = []
     vsam_all_ok = True
-
-    p_vmeta, ok_vmeta = find_file_in_tree(VSAM_INPUTS_DIR, "sweep_meta.sql")
-    if ok_vmeta:
-        vsam_items.append("    - sweep_meta.sql")
-    else:
-        vsam_items.append("    - sweep_meta.sql - MISSING (not found in vsam/inputs or subfolders)")
-        vsam_all_ok = False
 
     p_vmap, ok_vmap = find_file_in_tree(VSAM_INPUTS_DIR, "vsam_master_mapping.xlsx")
     if ok_vmap:
@@ -487,7 +487,6 @@ def handle_vsam(args):
         if getattr(args, "s3", None): c.extend(["--s3", args.s3])
         if getattr(args, "company", None): c.extend(["--company", args.company])
         if getattr(args, "tbl_col", None): c.extend(["--tbl-col", args.tbl_col])
-        if getattr(args, "rows", None): c.extend(["--rows", str(args.rows)])
         run_or_bg("vsam_02_inventory", c, getattr(args, "bg", False))
 
     # Step 03: Type Gate - PK verification & schema col detection
@@ -711,7 +710,6 @@ def main():
     v_inv.add_argument("--s3", help="Target S3 prefix")
     v_inv.add_argument("--company", help="Comma-separated companies")
     v_inv.add_argument("--tbl-col", choices=["headers", "copybook"], help="Table column names: S3 file headers (default) or mapped copybook column names")
-    v_inv.add_argument("--rows", default=None, metavar="N|all", help="Rows of a local file used to look for key candidates (default: all)")
     v_inv.add_argument("--bg", action="store_true", help="Run in background")
 
     v_gate = v_sub.add_parser("type-gate", aliases=["gate"], help="Step 03: PK uniqueness verification & schema column detection")

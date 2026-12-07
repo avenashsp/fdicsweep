@@ -1,8 +1,8 @@
-# SWEEP Unified Data Migration Framework (v5.93)
+# SWEEP Unified Data Migration Framework (v5.94)
 
 ## 1. Executive Summary
 
-**SWEEP** (v5.93) is an enterprise-grade, high-throughput unified database migration framework built to migrate multi-terabyte financial datasets from both **Oracle SQL DDL dumps** and **VSAM flat files (COBOL copybooks)** into **AWS RDS Aurora PostgreSQL** with per-file transactional atomicity on the Oracle track, loud failures instead of silent data loss, and high ingestion velocity.
+**SWEEP** (v5.94) is an enterprise-grade, high-throughput unified database migration framework built to migrate multi-terabyte financial datasets from both **Oracle SQL DDL dumps** and **VSAM flat files (COBOL copybooks)** into **AWS RDS Aurora PostgreSQL** with per-file transactional atomicity on the Oracle track, loud failures instead of silent data loss, and high ingestion velocity.
 
 Unlike traditional migration tools that stage gigabytes or terabytes of CSV data onto local bastion disks or perform slow row-by-row ORM inserts, SWEEP uses a **zero-disk streaming pipeline** that pulls compressed data directly from Amazon S3, uncompresses it in memory via Unix pipes, and streams it into PostgreSQL with the CSV `\copy` protocol (Oracle track; the VSAM track routes rows by schema and sends them as batched `INSERT`s - see "Reliability & Safety Guarantees").
 
@@ -49,7 +49,7 @@ To achieve maximum ingestion velocity, heavy database constraints and indexes ar
 ### 3. Merged Ingestion Step in VSAM
 In the VSAM pipeline, Steps 04-05 create **every table of the mapping workbook in every active schema** (tables x active schemas, `bcs` included) with its primary key, and Step 05 applies the tables and the primary keys and Step 06 (`vsam load-data`) only loads data, with the same staged, one-transaction-per-file workflow as the Oracle track: bad rows (`BAD_VALUE`, `NOT_NULL`, `PK_BLANK`, `PK_SENTINEL`, `ALL_NULL`) are rejected and reported, and valid rows are upserted via `ON CONFLICT (pk_cols) DO UPDATE ... WHERE ... IS DISTINCT FROM ...`. Only the newest file version per (company, source file) is loaded.
 - **VSAM files are full snapshots.** A table **with** a primary key is upserted in place (rows missing from a newer snapshot are not deleted). A table **without** one is **replaced** by each new snapshot: all files of the table are loaded in a single transaction on one connection (temp staging, `TRUNCATE` + `INSERT`, `load_log` rows, `COMMIT`); if any file fails the table keeps its old data. Partial runs (`--company`, `--tables`, `--limit-files`) need `--force-truncate` to replace a populated table, because other source files of a shared table may be missing.
-- **Keys are never guessed.** A primary key comes only from a copybook KEY/KEM group (with every key column reliably mapped) or from a person (`korg_overrides`); positional auto-discovery only produces a *candidate* that is reported, not applied. A key that cannot be applied is an error.
+- **Keys are never guessed.** A primary key comes only from the `pkey` column of the `copybook_mapping` sheet (blank = keyless) or from a person (`korg_overrides`, which wins). Nothing is detected from the copybook text or the data. A key that cannot be applied is an error.
 - **A failed VSAM file leaves no partial data** (one transaction per file); a file is reloaded only when its S3 LastModified / ETag / size changed (or with `--reload`).
 
 ### 3b. Header-to-Copybook Column Mapping (VSAM Step 02)
@@ -62,7 +62,7 @@ VSAM files always have a header row, but its names and column order differ from 
 - **Active Schema Cross-Routing**: If a record contains an active schema identifier from Agiletics (even if not explicitly mapped to that file, e.g. FDIC file containing `110` / `bss01110`), records route directly into that active schema. Inactive schemas and invalid sentinel values route to `bcs`.
 
 ### 5. Key Candidates (never applied)
-- When copybooks are missing, unique columns are searched sequentially from left to right (up to 8 columns) and **reported as candidates only** (`candidate key (not applied)`); a guessed key is never applied. A key becomes a primary key only when it comes from `korg_overrides` (wins) or a copybook KEY group (every key column an ACCEPTED match), and only when you run Step 06 `apply-obj` for that table (v5.93).
+- A key becomes a primary key only when it comes from `korg_overrides` (wins) or the `pkey` column of the `copybook_mapping` sheet, and only when you run Step 06 `apply-obj` for that table (v5.94).
 - A copybook key that cannot be applied (duplicates in the data, key columns missing from the file) is reported by Step 03 (`PK_ERROR`) and Step 04 (key not planned); Step 06 `apply-obj` cannot create a key on duplicates / NULLs and leaves that table keyless. A file without a copybook is loaded without a key (keyless).
 - **No company is special** (AGILETIC included): types and keys come from copybooks; a file without a copybook gets text columns and no key. Nothing is inferred except the widening of `varchar(n)` columns (`PIC X(n)`, unsigned `PIC 9(n)`) to the longest value in the file; no date or timestamp conversion.
 
@@ -77,7 +77,7 @@ VSAM files always have a header row, but its names and column order differ from 
 - PostgreSQL **16 or later** is required (`pg_input_is_valid`); the loaders and `sweep.py check` verify it.
 - The primary key of `sweep_ctl.load_log` is `uri`; see `docs/sweep_outputs.md` for the full column list.
 
-### 7. Reliability & Safety Guarantees (v5.93)
+### 7. Reliability & Safety Guarantees (v5.94)
 - **Exit codes:** every step exits non-zero when it cannot do its job (missing inputs, failed loads, failed DDL, failed validation), so `run-all` and CI stop at the first failing step.
 - **No shell injection:** S3 keys and file names are never interpolated into shell command lines. Python callers use argument lists; the one `\copy ... FROM PROGRAM '...'` command string is built with `shlex.quote`. Keys containing spaces, quotes, `;` or `$()` load correctly.
 - **Stream errors are visible:** S3 / gzip failures surface as errors (not as "empty file"); header and sample peeks check the pipeline's exit status and stderr.
@@ -98,7 +98,7 @@ VSAM files always have a header row, but its names and column order differ from 
 
 ```
 fdicsweep/
-├── sweep.py                     # Root unified CLI entrypoint (v5.93)
+├── sweep.py                     # Root unified CLI entrypoint (v5.94)
 ├── sweep.env                    # Environment variables (RDS endpoint, credentials, S3 buckets) - git-ignored
 ├── sweep.env.sample             # Sample environment template
 ├── sweep_common.py              # Config/env loading, psql helpers (timeouts, retries), logging, Excel, type mapping
@@ -129,7 +129,7 @@ fdicsweep/
 │   ├── oracle_08_validate.py    # Step 08: Parity audit orchestration (returns pass/fail)
 │   ├── oracle_08_catalog.py     #   - PostgreSQL catalog queries (one function per catalog)
 │   ├── oracle_08_audit.py       #   - comparison levels: schemas, tables, columns, constraints, indexes, ...
-│   ├── inputs/                  # Oracle DDL SQL dumps, sweep_meta.sql
+│   ├── inputs/                  # Oracle DDL SQL dumps
 │   ├── outputs/                 # CSV outputs, generated SQL scripts (git-ignored)
 │   ├── reports/                 # Formatted Excel audit reports (git-ignored)
 │   └── logs/                    # Timestamped execution logs (git-ignored)
@@ -160,13 +160,13 @@ fdicsweep/
 │
 ├── tests/                       # pytest suite (unit + PostgreSQL integration tests)
 ├── .github/workflows/ci.yml     # CI: compile, pyflakes, pytest against PostgreSQL 16
-├── docs/                        # DOCUMENTATION (v5.93)
+├── docs/                        # DOCUMENTATION (v5.94)
 │   ├── project_overview.md      # Architecture, executive summary, design principles
 │   ├── commands_oracle.md       # Complete CLI command reference for Oracle track
 │   ├── commands_vsam.md         # Complete CLI command reference for VSAM track
 │   ├── flag_arguments.md        # Comprehensive CLI flags & environment variables reference
 │   └── sweep_outputs.md         # Operational monitoring sample outputs & Excel structures
-└── CHANGELOG_v5.93.md                 # Release changelog and version history (newest first)
+└── CHANGELOG_v5.94.md                 # Release changelog and version history (newest first)
 ```
 
 > **How steps are launched.** Steps are modules run from the repository root: `python3 -m oracle.oracle_06_load_data ...`

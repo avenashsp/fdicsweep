@@ -44,6 +44,21 @@ def write_csv(path, header, rows):
         w.writerows(rows)
 
 
+def set_pkeys(repo_dir, pkeys):
+    """Fills the `pkey` column of the copybook_mapping sheet of the copy of the mapping workbook: {copybook: 'col1,col2'}."""
+    import openpyxl
+    path = repo_dir / "vsam" / "inputs" / "vsam_master_mapping.xlsx"
+    wb = openpyxl.load_workbook(path)
+    ws = wb["copybook_mapping"]
+    head = [str(c.value).strip().lower() if c.value else "" for c in ws[1]]
+    col = head.index("pkey") + 1
+    for row in range(2, ws.max_row + 1):
+        cb = str(ws.cell(row=row, column=head.index("copybook") + 1).value or "").upper()
+        if cb in pkeys:
+            ws.cell(row=row, column=col, value=pkeys[cb])
+    wb.save(path)
+
+
 @pytest.fixture()
 def repo(tmp_path, pg_db):
     dst = tmp_path / "repo"
@@ -51,6 +66,7 @@ def repo(tmp_path, pg_db):
         ".git", "__pycache__", "outputs", "reports", "logs", ".pytest_cache", "tests", ".sweep_bg_jobs.json*", "sweep_latest.log"))
     (dst / "vsam" / "inputs" / "copybooks").mkdir(parents=True, exist_ok=True)
     (dst / "vsam" / "inputs" / "copybooks" / "ACHFILE.txt").write_text(ACH_COPYBOOK)
+    set_pkeys(dst, {"ACHFILE": "ach_acct_nbr,ach_korg", "BLKFUND": "blk_fund_id,blk_korg"})
     data = tmp_path / "data" / "batch"
     data.mkdir(parents=True)
     env = dict(os.environ, PGDATABASE=pg_db, VSAM_BASE=str(tmp_path / "data"), PYTHONPATH=str(dst),
@@ -168,15 +184,17 @@ def test_dates_stay_text_leading_zeros_are_kept_and_varchar_widens_to_the_longes
     assert q("SELECT count(*) FROM sweep_ctl.load_rejects") == "0"
 
 
-def test_guessed_keys_are_reported_but_not_applied(repo):
+def test_a_blank_pkey_means_no_key_and_nothing_is_detected(repo):
     repo_dir, data, env = repo
     write_snapshot(data, "20240101", "A", range(1, 6), "x", 5)
     run_steps(repo_dir, env, STEPS[:2])
     import pandas as pd
     inv = pd.read_csv(repo_dir / "vsam" / "outputs" / "vsam_02_inventory.csv", dtype=str).fillna("")
     row = inv[inv["source_filename"] == "BCSXREF"].iloc[0]
-    assert row["key_columns"] in ("", "b_korg")          # never an auto-discovered key
-    assert "ref_id" in row["candidate_key_columns"] and "KEY_CANDIDATE_NOT_APPLIED" in row["issues"]
+    assert row["key_columns"] == "" and row["key_source"] == "NONE"          # blank pkey: keyless, no data-based guess
+    assert "candidate_key_columns" not in inv.columns and "KEY_CANDIDATE_NOT_APPLIED" not in row["issues"]
+    ach = inv[inv["source_filename"] == "ACHFILE"].iloc[0]
+    assert ach["key_source"] == "COPYBOOK" and ach["key_columns"] == "account_number, b_korg"       # from the pkey column
 
 
 def test_gzip_timestamped_file_names_are_accepted(repo):
@@ -360,8 +378,8 @@ def test_step_summaries_show_the_requested_fields_with_accurate_values(repo):
     for sch in ("bcs", "bss00098", "bss01001", "bss01104", "bss01105", "bss01108", "bss01110", "bss01112", "bss01115", "bss01116", "bss01120"):
         assert s2[f"- {sch}"] == str(per_schema.get(sch, 0)), (sch, per_schema)
     assert s2["- bss01104"] == "1" and s2["- bss01105"] == "0"
-    # STEP 3: ACHFILE has a copybook key (valid), BCSXREF only a reported candidate
-    assert (s3["files profiled"], s3["files with pk"], s3["- copybook pk"], s3["- candidate pk (not applied)"]) == ("2", "1", "1", "1")
+    # STEP 3: ACHFILE has a key from the pkey column (valid), BCSXREF has none
+    assert (s3["files profiled"], s3["files with pk"], s3["- copybook pk (pkey column)"]) == ("2", "1", "1")
     assert (s3["PK passed files"], s3["PK failed files (key column missing in the file)"], s3["files with korg col"], s3["columns with type issues"]) == ("1", "0", "1", "0")
     # STEP 4 / 5: what was generated is what was applied (tables in every active schema + bcs); keys are only planned
     assert s4["tables generated"] == s5["tables applied"] and s4["schemas generated"] == s5["schemas applied"]

@@ -1,4 +1,4 @@
-# SWEEP CLI Command Reference - Oracle Migration Track (v5.93)
+# SWEEP CLI Command Reference - Oracle Migration Track (v5.94)
 
 Complete command reference for the **Oracle Migration Track** of the SWEEP Unified Data Migration Framework.
 
@@ -16,6 +16,7 @@ python3 sweep.py check
 # Check against a custom Oracle S3 bucket URI
 python3 sweep.py check --s3 s3://your-migration-bucket/oracle-migration-qa/
 ```
+`check` also lists the variables of the env file (`sweep.env`) with the value in force; `(shell)` marks one that your shell overrides. The database (`PG*`) and AWS (`AWS_*`, the S3 buckets) settings are not listed, and a name containing `PASSWORD`, `SECRET`, `TOKEN` or `CREDENTIAL` shows `****`.
 
 ### Live Process Status (`status`)
 Inspects active background daemons, start timestamps, PIDs, elapsed execution times, and exit statuses:
@@ -214,7 +215,7 @@ python3 sweep.py oracle apply-ddl --skip-meta
 python3 -m oracle.oracle_05_apply_ddl --schemas BSS01001
 ```
 
-* **Inputs**: `oracle/inputs/sweep_meta.sql`, `oracle/outputs/pre_load/*_tables.sql`
+* **Inputs**: `sweep_meta.sql` (root folder), `oracle/outputs/pre_load/*_tables.sql`
 * **Target DB**: Provisions `sweep_ctl.load_log`, target schemas, and bare tables
 * **Exit code**: non-zero if any DDL script failed (the remaining scripts are still attempted and listed in the report)
 * **Report**: `oracle/reports/<db>_oracle_05_apply_ddl_report_<timestamp>.xlsx`
@@ -371,7 +372,7 @@ python3 sweep.py oracle load-data --min-size-mb 1000 --workers 2 --bg
 
 ### Delta mode (v5.8.8) - big files with repeated keys
 
-Without `--fast-bulk` a load is an upsert load. A big file (compressed size >= `--chunk-min-mb`, chunked) whose table has a primary / unique key is loaded in **committed batches** instead of one transaction: every valid row is staged once in `sweep_stage._all_<token>`, the key range is cut into batches of `SWEEP_DELTA_BATCH_ROWS` rows (default 5,000,000, `0` = off), and each batch keeps the **last version of every key** (the last line wins), checks alternate keys and upserts in its own transaction. Alternate-key duplicates **inside a batch** follow last-row-wins; a row whose alternate key is already used by a different row of the table - also one committed by an earlier batch of the same file - is rejected `ALT_KEY_CONFLICT` (use `SWEEP_DELTA_BATCH_ROWS=0` for the exact single-transaction result). After each batch the log shows the progress and an estimate of the time left. The log shows `batch N/M committed - ...` lines. A failed batch leaves the earlier ones committed and the file unmarked - load it again (idempotent). `--fast-bulk` and small / keyless files are not affected. **`--plain-insert`** (5.93): each batch first inserts its rows sorted with `ON CONFLICT DO NOTHING` (no probe); only the rows that clash are then probed + upserted. **`--skip-batches N`** skips the first N batches that an earlier run already committed. Details: `CHANGELOG_v5.93.md`.
+Without `--fast-bulk` a load is an upsert load. A big file (compressed size >= `--chunk-min-mb`, chunked) whose table has a primary / unique key is loaded in **committed batches** instead of one transaction: every valid row is staged once in `sweep_stage._all_<token>`, the key range is cut into batches of `SWEEP_DELTA_BATCH_ROWS` rows (default 5,000,000, `0` = off), and each batch keeps the **last version of every key** (the last line wins), checks alternate keys and upserts in its own transaction. Alternate-key duplicates **inside a batch** follow last-row-wins; a row whose alternate key is already used by a different row of the table - also one committed by an earlier batch of the same file - is rejected `ALT_KEY_CONFLICT` (use `SWEEP_DELTA_BATCH_ROWS=0` for the exact single-transaction result). After each batch the log shows the progress and an estimate of the time left. The log shows `batch N/M committed - ...` lines. A failed batch leaves the earlier ones committed and the file unmarked - load it again (idempotent). `--fast-bulk` and small / keyless files are not affected. **`--plain-insert`** (5.94): each batch first inserts its rows sorted with `ON CONFLICT DO NOTHING` (no probe); only the rows that clash are then probed + upserted. **`--skip-batches N`** skips the first N batches that an earlier run already committed. Details: `CHANGELOG_v5.94.md`.
 
 ### Step 06 options (v5.8.8)
 

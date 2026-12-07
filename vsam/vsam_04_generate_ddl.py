@@ -46,7 +46,7 @@ from sweep_common import (
 )
 from vsam.common_colmap import effective_columns_meta
 from vsam.common_config import reject_removed_force_pk
-from vsam.vsam_common import get_all_active_schemas, get_korg_override_pkey, load_csv_safe, load_master_copybook_info, OUT
+from vsam.vsam_common import copybook_pkey_map, get_all_active_schemas, get_korg_override_pkey, load_csv_safe, load_master_copybook_info, OUT
 
 logger = get_logger("vsam_04_generate_ddl", "vsam_04_generate_ddl")
 
@@ -332,7 +332,7 @@ def main():
             continue
         cols = [{"col_name": f["col_name"], "field_name": f.get("field_name", ""), "sql_type": f["sql_type"], "is_filler": "NO"} for f in fields]
         # the override sheet wins over the copybook key
-        key_cols = get_korg_override_pkey("", item.get("filename", ""), "") or [f["col_name"] for f in fields if f.get("is_key") == "YES"]
+        key_cols = get_korg_override_pkey("", item.get("filename", ""), "") or copybook_pkey_map().get(cb_key, [])
         if key_cols and not all(k in {c["col_name"] for c in cols} for k in key_cols):
             pk_errors.append(f"{only_schema or 'ALL'}.{table}")
             logger.error(f"[{table}] key column(s) {', '.join(key_cols)} are not copybook columns: the key cannot be created, table generated without it")

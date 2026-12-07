@@ -52,7 +52,6 @@ from vsam.vsam_common import (
     extract_version_key,
     filter_invalid_rows,
     filter_latest_versions,
-    find_unique_key_columns_sequential,
     get_korg_override_pkey,
     get_last_3_digits,
     columns_from_headers,
@@ -489,8 +488,8 @@ def profile_source(source_key, rows, key_cols, target_schemas, columns_meta, mod
     hdr_of = {m["col_name"]: (m.get("header") or m["col_name"]) for m in (columns_meta or [])}
     key_cols_df = [hdr_of.get(k, k) for k in key_cols]   # key columns as named in the file
 
-    # Keys come ONLY from korg_overrides or the copybook KEY group (every source company alike);
-    # positional discovery below is a reported candidate, never applied. Column types come from the copybook.
+    # Keys come ONLY from korg_overrides or the `pkey` column of the copybook_mapping sheet (every source company alike);
+    # nothing is detected from the copybook text or from the data. Column types come from the copybook.
     has_copybook = bool(columns_meta)
     if not force_pk:
         # keyless run: nothing is applied, every run truncates the table and loads it again
@@ -526,26 +525,13 @@ def profile_source(source_key, rows, key_cols, target_schemas, columns_meta, mod
             if null_cnt or dup_cnt:
                 logger.warning(f"  [PK] {source_key}: key {', '.join(key_cols)} ({pk_source.lower()}): {null_cnt} blank/NULL-key row(s), "
                                f"{dup_cnt} duplicate-key row(s) in the latest file - rejected at load")
-    elif has_copybook:
-        result["extracted_pk_cols"] = []
-        result["pk_valid"] = False
-        result["pk_cols"] = []
-        result["pk_type"] = "NO_PK"
-        result["issues"].append("NO_PK_IN_COPYBOOK")
     else:
-        # Copybook NOT present: sequential positional discovery is only a SUGGESTION. A guessed key can be
-        # wrong or unstable, so it is reported as a candidate and never applied as a primary key.
-        discovered = find_unique_key_columns_sequential(df, max_cols=8)
+        # no `pkey` in the copybook_mapping sheet (and none in korg_overrides): no copybook or no key in it. Nothing is detected.
         result["extracted_pk_cols"] = []
-        result["candidate_pk_cols"] = list(discovered) if discovered else []
         result["pk_valid"] = False
         result["pk_cols"] = []
         result["pk_type"] = "NO_PK"
-        if discovered:
-            result["issues"].append(f"KEY_CANDIDATE_NOT_APPLIED({len(discovered)}): {', '.join(discovered)}")
-            logger.info(f"  [KEY-CANDIDATE] {source_key}: unique columns {', '.join(discovered)} (not applied; add to korg_overrides to approve)")
-        else:
-            result["issues"].append("NO_UNIQUE_DATA_UPTO_8_COLS")
+        result["issues"].append("NO_PK_IN_COPYBOOK" if has_copybook else "NO_COPYBOOK_NO_PK")
 
     # Column types: copybook types (standard mapping); the data only widens varchar(n) columns (see detect_type_overrides). A file without a copybook gets text columns from its headers.
     if not columns_meta:
@@ -816,8 +802,8 @@ def main():
                 "pk_type": result["pk_type"],
                 "pk_cols": ", ".join(result["pk_cols"]),
                 "pk_valid": "YES" if result["pk_valid"] else "NO",
-                # where the key comes from: korg_overrides / the copybook KEY group, a reported candidate, or none
-                "pk_source": result.get("pk_source", "NONE") if extracted_pk else ("CANDIDATE" if result.get("candidate_pk_cols") else "NONE"),
+                # where the key comes from: korg_overrides, the copybook_mapping `pkey` column, or none
+                "pk_source": result.get("pk_source", "NONE") if extracted_pk else "NONE",
                 "blank_or_null_key_rows": result.get("pk_null_rows", 0) if is_latest == "YES" else 0,
                 "duplicate_key_rows": result.get("pk_dup_rows", 0) if is_latest == "YES" else 0,
                 "pk_error": result.get("pk_error", ""),
@@ -885,7 +871,6 @@ def main():
 
     with_override_pk = sum(1 for r in gate_rows if r["pk_source"] == "OVERRIDE")
     with_copybook_pk = sum(1 for r in gate_rows if r["pk_source"] == "COPYBOOK")
-    with_candidate_pk = sum(1 for r in gate_rows if r["pk_source"] == "CANDIDATE")
     passed = sum(1 for r in gate_rows if r["pk_source"] in ("COPYBOOK", "OVERRIDE") and r["pk_valid"] == "YES")
     failed = sum(1 for r in gate_rows if r["pk_source"] in ("COPYBOOK", "OVERRIDE") and r["pk_valid"] == "NO")
     sources = {id(v): v for v in all_results.values()}.values()          # one entry per source (the dict holds two keys each)
@@ -901,10 +886,9 @@ def main():
     log_summary(logger, Path(__file__).name, [
         "STEP 3:",
         ("files profiled", len(gate_rows)),
-        ("files with pk", with_override_pk + with_copybook_pk),            # candidates are reported, never applied
+        ("files with pk", with_override_pk + with_copybook_pk),
         ("  - override pk (korg_overrides)", with_override_pk),
-        ("  - copybook pk", with_copybook_pk),
-        ("  - candidate pk (not applied)", with_candidate_pk),
+        ("  - copybook pk (pkey column)", with_copybook_pk),
         ("PK passed files", passed),
         ("PK failed files (key column missing in the file)", failed),
         ("sources with pk", len(pk_sources)),

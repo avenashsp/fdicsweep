@@ -1,4 +1,4 @@
-# SWEEP CLI Command Reference - VSAM Migration Track (v5.93)
+# SWEEP CLI Command Reference - VSAM Migration Track (v5.94)
 
 Complete command reference for the **VSAM Migration Track** of the SWEEP Unified Data Migration Framework.
 
@@ -82,7 +82,7 @@ python3 sweep.py vsam run-all --workers 4 --bg
 
 ## 2. VSAM Step-by-Step Command Reference (Steps 01 - 08)
 
-### Primary keys (v5.93): Step 06 `apply-obj` is optional
+### Primary keys (v5.94): Step 06 `apply-obj` is optional
 Steps 03-05 create keyless tables. **Step 06 `apply-obj`** creates the primary keys, only for the tables you choose; Step 07 then loads according to what each table has:
 
 | Table | Step 07 behaviour |
@@ -96,7 +96,7 @@ Steps 03-05 create keyless tables. **Step 06 `apply-obj`** creates the primary k
 - A key cannot be created when the table already holds duplicates or NULLs in the key: that table stays keyless, the log says how many NULL rows / duplicate keys, the other tables continue (exit code 1 so you notice).
 
 ### Step 01: Extract Copybook Metadata (`extract` / `extract-copybooks`)
-Parses all COBOL copybooks (`.txt`, `.cbl`, `.cob`) in `vsam/inputs/copybooks/` (or `VSAM_COPYBOOK_DIR`) to extract column metadata, Cobol PICTURE datatypes, and identify candidate primary keys (fields grouped under `KEY` or `KEM`, or containing `KEY` in field name).
+Parses all COBOL copybooks (`.txt`, `.cbl`, `.cob`) in `vsam/inputs/copybooks/` (or `VSAM_COPYBOOK_DIR`) to extract column metadata, Cobol PICTURE datatypes, and mark the fields of a `KEY` / `KEM` group (a layout hint only: the primary key itself comes from the `pkey` column of the `copybook_mapping` sheet).
 
 The reader (`vsam/common_cobol.py`) copes with real mainframe layouts:
 - fixed-format **sequence areas** - line/change numbers in columns 1-6 (`106618`) and in columns 73-80 (`00040001`), including numbers glued to the closing period (`VALUE SPACE.00050001`);
@@ -146,7 +146,7 @@ Each match carries a score and a status: **ACCEPTED** (score >= 0.70, exact, ove
 The default can also be set with `VSAM_TBL_COL`. The choice is stored in `vsam/outputs/vsam_02_column_map.csv`, which Steps 03, 04, 06 and 07 read, so they cannot disagree. Switching later means re-running Steps 02-05 on fresh tables (existing tables are not renamed).
 
 #### Keys
-A primary key is applied only when it comes from a **copybook KEY/KEM group** (every key column must be an ACCEPTED match) or from a person (`korg_overrides` sheet). Unique columns that the code finds by itself are listed as `candidate key (not applied)` in the report and never become a primary key - a guessed key can be wrong. Tables without a key are replaced by each new snapshot (see Step 06).
+A primary key is planned only when it comes from the **`pkey` column of the `copybook_mapping` sheet** of `vsam_master_mapping.xlsx` (the key fields of the copybook, separated by comma, semicolon or `+`; blank = no copybook or no key in it = keyless) or from a person (`korg_overrides` sheet, which wins). Nothing is detected from the copybook text or from the data. Tables without a key are replaced by each new snapshot (see Step 06).
 
 ```bash
 # Standard discovery and inventory mapping
@@ -168,14 +168,14 @@ python3 -m vsam.vsam_02_inventory --company FDIC
 * **Outputs Generated**:
   - `vsam/outputs/vsam_02_inventory.csv`, `vsam_02_load_matrix.csv`, `vsam_02_latest_file_headers.csv` (unprefixed legacy copies are also written).
   - `vsam/outputs/vsam_02_column_map.csv`: one row per header (and per unused copybook column) - see the `ColumnMapping` sheet below.
-  - `vsam/reports/<db>_vsam_02_inventory_report_<timestamp>.xlsx`: sheets `Summary`, `FileInventory` (adds `key source`, `candidate key (not applied)`, `mapped / review / unmapped columns`), `LatestFileHeaders` and **`ColumnMapping`** (`source_company`, `source_filename`, `latest_filename`, `copybook_name`, `header_position`, `header`, `table_column`, `copybook_field`, `copybook_col`, `pic`, `usage`, `copybook_type`, `pg_type`, `is_key`, `score`, `confidence`, `status`, `method`, `tbl_col_mode`).
+  - `vsam/reports/<db>_vsam_02_inventory_report_<timestamp>.xlsx`: sheets `Summary`, `FileInventory` (adds `key source`, `mapped / review / unmapped columns`), `LatestFileHeaders` and **`ColumnMapping`** (`source_company`, `source_filename`, `latest_filename`, `copybook_name`, `header_position`, `header`, `table_column`, `copybook_field`, `copybook_col`, `pic`, `usage`, `copybook_type`, `pg_type`, `is_key`, `score`, `confidence`, `status`, `method`, `tbl_col_mode`).
 
 > Only the newest file version per (company, source file) is kept, always (VSAM files are full snapshots). `sweep.py vsam inventory` exposes `--s3` and `--company`.
 
 ---
 
 ### Step 03: Type Gate, PK Verification & Schema Column Detection (`type-gate` / `gate`)
-Reads actual CSV data from S3 to verify candidate primary keys, profile data types using exact column headers from line 1 (`header=0`), and classify schema columns. Processes the single latest version per file:
+Reads actual CSV data from S3 to verify the planned primary keys, profile data types using exact column headers from line 1 (`header=0`), and classify schema columns. Processes the single latest version per file:
 - **Sentinel & Blank Record Filtering**: Completely ignores and purges records where all column values are NULL, empty strings `""`, whitespace `'   '`, sentinel placeholder values (`"9"`, `"9999"`, `"9999-99-99"`, `"9999_99_99"`, `"999999"`), or literal nulls (`nan`, `none`, `null`). They are excluded from analysis, never counted in `rows_checked` or `rows_total`, and never evaluated for PK uniqueness or type errors. Files with only invalid/sentinel data rows are classified as **`EMPTY_NO_DATA`**.
 - **No Synthetic `col_1`/`col_2`**: Reads line 1 as headers (`header=0`) to map true column names directly.
 - **Standard types.** Types come from the copybook (Step 01 mapping): `PIC X(n)`/`A(n)` and every **integer** field without `V` that is COMP-3 or DISPLAY, signed or not (`S9(07) COMP-3`, `S9(5)`, `9(7)`) -> `varchar(n)` (text: leading zeros kept, trailing spaces trimmed on load, so a date such as `2024-01-15` in a packed field loads as it is); fields **with decimals** (`S9(p)V9(s)` COMP-3 or zoned) -> `numeric(p+s, s)`; COMP/COMP-4/COMP-5/BINARY `S9(1-4)` -> `smallint`, `S9(5-9)` -> `integer`, `S9(10-18)` -> `bigint` (an unsigned 9-digit one -> `bigint`); COMP-1 -> `real`; COMP-2 -> `double precision`. Never float for decimals. **No date or timestamp conversion exists.**
@@ -202,7 +202,7 @@ python3 -m vsam.vsam_03_type_gate --workers 4
 ```
 
 * **Outputs Generated**:
-  - `vsam/outputs/vsam_03_type_gate.json` and `vsam_03_type_gate_status.csv`: type profiling results, PK candidates, schema routing metadata and column definitions.
+  - `vsam/outputs/vsam_03_type_gate.json` and `vsam_03_type_gate_status.csv`: type profiling results, PK verification, schema routing metadata and column definitions.
   - `vsam/reports/<db>_vsam_03_type_gate_report_<timestamp>.xlsx`: sheets `TypeGateSummary` (11 columns: `S3 file name`, `source key`, `schema`, `copybook`, `table`, `has PK?`, `PK Columns`, `is PK valid`, `has schema_col?`, `schema_col`, `Full S3 URI`), `GateSummary`, `PKVerification`, `SchemaColumnDetect`, `TypeIssues`.
   - A source that fails to profile is recorded as `BLOCKED` with the error text; the step itself still completes.
   - Types come from the Step 02 column map (copybook types). A value that does not fit its column type is rejected when loading (`BAD_VALUE`); the column is not turned into text.

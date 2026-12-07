@@ -39,7 +39,7 @@ def deploy_ddl(schemas_filter=None, skip_meta=False):
     if not has_db_auth():
         logger.error(AUTH_HELP)
         return False
-    meta_sql_file = SWEEP_META_SQL if SWEEP_META_SQL.exists() else (BASE_DIR / "sweep_meta.sql")
+    meta_sql_file = SWEEP_META_SQL
 
     logger.info(f"Target Database: {PGUSER}@{PGHOST}:{PGPORT}/{PGDATABASE}")
 

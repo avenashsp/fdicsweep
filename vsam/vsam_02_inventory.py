@@ -13,7 +13,6 @@ Generates:
 =============================================================================
 """
 import sys
-import re
 import csv
 import gzip
 import argparse
@@ -45,18 +44,15 @@ from vsam.vsam_common import (
     common_schema_name,
     COPYBOOK_DIR,
     copybook_overrides,
+    copybook_pkey_map,
     copybook_ref,
-    delim_for,
     extract_version_key,
-    filter_invalid_rows,
     filter_latest_versions,
     find_copybook_files,
-    find_unique_key_columns_sequential,
     first_row,
     get_korg_override_pkey,
     get_vsam_folders,
     load_master_copybook_info,
-    make_columns_unique,
     match_source,
     OUT,
     parse_filename,
@@ -206,17 +202,8 @@ def inspect_file_header(p, cb_cols):
 
 
 def load_copybook_key_map():
-    """Load copybook PK field names from Step 01 output."""
-    cb_csv = OUT / "vsam_01_copybook_extracts.csv"
-    key_map = {}  # copybook_name_upper -> [col_name, ...]
-    if cb_csv.exists():
-        df = pd.read_csv(cb_csv, dtype=str).fillna("")
-        for _, row in df[df["is_key"] == "YES"].iterrows():
-            cb = row["copybook_file"].upper().split(".")[0]  # strip .txt
-            key_map.setdefault(cb, [])
-            if row["col_name"] and row["col_name"] not in key_map[cb] and row["is_filler"] != "YES":
-                key_map[cb].append(row["col_name"])
-    return key_map
+    """Copybook primary keys: the `pkey` column of the copybook_mapping sheet (blank = no key). Nothing is detected."""
+    return copybook_pkey_map()
 
 
 def load_copybook_columns_map():
@@ -339,15 +326,9 @@ def main():
                         help="Table column names: 'headers' = S3 file headers (default, or VSAM_TBL_COL env) or "
                              "'copybook' = names of the mapped copybook columns. Datatypes always come from the "
                              "mapped copybook column.")
-    parser.add_argument("--rows", default="all", metavar="N|all",
-                        help="Rows of a local file used to look for key CANDIDATES (reported only, never applied): all (default) or a number")
     parser.add_argument("--bg", action="store_true", help="Run in background")
     args = parser.parse_args()
     tbl_col = resolve_tbl_col(args.tbl_col)
-    try:
-        cand_rows = None if str(args.rows).strip().lower() == "all" else int(args.rows)
-    except ValueError:
-        parser.error("--rows must be 'all' or a number")
 
     filter_companies = [c.strip().upper() for c in args.company.split(",")] if args.company else None
 
@@ -364,7 +345,7 @@ def main():
     cb_fields_map = load_copybook_fields()
     column_overrides = load_column_overrides()
     previous_maps = load_previous_map()          # sticky: headers keep last run's copybook match
-    keys_cache = {}                              # (token, source) -> (keys, key source, candidates, issues)
+    keys_cache = {}                              # (token, source) -> (keys, key source, issues)
     colmap_cache = {}                            # (token, source) -> (entries, finalized rows)
     column_map_rows = []
     row_refs = defaultdict(list)                 # (token, source) -> inventory / matrix rows to refresh after unification
@@ -612,20 +593,16 @@ def main():
             col_review = sum(1 for e in col_entries if e["status"] == "REVIEW")
             col_unmapped = sum(1 for e in col_entries if e["status"] == "UNMAPPED")
 
-            # Determine key columns using hierarchy (a key is only applied when it comes from a trusted source, and only
-            # with --force-pk - Steps 03, 04 and 06 ignore these keys without it):
+            # Key columns (planned here, created only by Step 06 apply-obj):
             # 1. korg_overrides sheet (typed by a person) - overrides everything
-            # 2. Copybook keys            (translated to table columns; every key column must be ACCEPTED)
-            # 3. mapping sheet key column
-            # 4. Auto-discovery from data -> reported as CANDIDATE only, NEVER applied as a primary key
+            # 2. the `pkey` column of the copybook_mapping sheet (translated to table columns); blank = no key
+            # Nothing is detected from the copybook text or from the data.
             if cm_key in keys_cache:
-                final_keys, key_source, candidate_keys, key_issues = keys_cache[cm_key]
+                final_keys, key_source, key_issues = keys_cache[cm_key]
             else:
                 cb_keys = cb_key_map.get(cb_key_name, [])
                 override_keys = get_korg_override_pkey(company, src, p.name)
-                korg_key_raw = (m[2] or "") if m else ""
-                korg_keys = [norm_col(c.strip()) for c in re.split(r"[,;+]", korg_key_raw) if c.strip()] if korg_key_raw else []
-                key_issues, candidate_keys = [], []
+                key_issues = []
 
                 if override_keys:
                     final_keys, key_source = resolve_user_keys(override_keys, col_entries, tbl_col), "OVERRIDE"
@@ -636,26 +613,12 @@ def main():
                         # a copybook key column that is not in the file stays a key (copybook names): Step 03 reports it as a PK
                         # error under --force-pk (a table with a key is never loaded keyless); without the flag keys are ignored
                         final_keys = [norm_col(k) for k in cb_keys]
-                elif korg_keys and cb_found:     # without a copybook the korg column is only a schema discriminator
-                    final_keys, key_source = resolve_user_keys(korg_keys, col_entries, tbl_col), "KORG_SHEET"
                 else:
                     final_keys, key_source = [], "NONE"
-                if not final_keys and isinstance(p, Path) and p.exists() and p.stat().st_size > 0:
-                    # Auto-discovery is only a suggestion: it can pick a wrong or unstable key.
-                    try:
-                        d = delim_for(str(p))
-                        sample_df = pd.read_csv(p, sep=d, nrows=cand_rows, header=0, dtype=str)
-                        sample_df.columns = make_columns_unique(sample_df.columns)
-                        sample_df = filter_invalid_rows(sample_df)
-                        candidate_keys = find_unique_key_columns_sequential(sample_df, max_cols=8)
-                    except FILE_READ_ERRORS:
-                        candidate_keys = []
-                keys_cache[cm_key] = (final_keys, key_source, candidate_keys, key_issues)
+                keys_cache[cm_key] = (final_keys, key_source, key_issues)
 
             key_col_display = ", ".join(final_keys)
             issues.extend(key_issues)
-            if candidate_keys and not final_keys:
-                issues.append(f"KEY_CANDIDATE_NOT_APPLIED:{','.join(candidate_keys)}")
 
             # RULE EVALUATION
             # Rule 1: No copybook and No korg -> directly load it in the bcs schema
@@ -711,7 +674,6 @@ def main():
                 "postgres_table": tbl_mapped,
                 "key_columns": key_col_display,
                 "key_source": key_source,
-                "candidate_key_columns": ", ".join(candidate_keys),
                 "mapped_columns": col_mapped,
                 "review_columns": col_review,
                 "unmapped_columns": col_unmapped,
@@ -752,7 +714,7 @@ def main():
     inv_cols = [
         "folder", "version_date", "s3_filename", "company_token", "source_company", "source_filename",
         "has_header", "copybook_map", "korg_map", "copybook_status", "broker_name", "schema_name", "table_name",
-        "postgres_table", "key_columns", "key_source", "candidate_key_columns", "mapped_columns", "review_columns",
+        "postgres_table", "key_columns", "key_source", "mapped_columns", "review_columns",
         "unmapped_columns", "file_size_mb", "mapping_status", "full_path", "copybook_file", "issues"
     ]
     lm_cols = [
@@ -814,7 +776,6 @@ def main():
             "table name": r.get("table_name", ""),
             "key columns": r.get("key_columns", ""),
             "key source": r.get("key_source", ""),
-            "candidate key (not applied)": r.get("candidate_key_columns", ""),
             "mapped columns": r.get("mapped_columns", 0),
             "review columns": r.get("review_columns", 0),
             "unmapped columns": r.get("unmapped_columns", 0),
