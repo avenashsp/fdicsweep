@@ -134,7 +134,7 @@ def load_or_extract_metadata(dump_file=None, owners_filter=None):
             except (RuntimeError, OSError, ValueError, ImportError, AttributeError, KeyError) as e:
                 logger.error(f"Failed to auto-extract metadata: {e}")
         else:
-            logger.warning("No Oracle SQL dump file found in inputs/oracle/oracle_dump/. Proceeding with available files.")
+            logger.warning("No Oracle SQL dump file found in oracle/inputs/. Proceeding with available files.")
 
     def read_csv_dicts(path):
         if not path.exists():
@@ -301,7 +301,7 @@ def run_full_parity_audit(exact_counts=False, tables_filter=None, schemas_filter
 
     exec_summary = [
         {"Metric": "Audit Execution Timestamp", "Value": ts, "Parity_Assessment": "COMPLETED"},
-        {"Metric": "Master Oracle Dump Source", "Value": str(dump_file or "oracle/inputs/oracle_dump/"), "Parity_Assessment": "VERIFIED"},
+        {"Metric": "Master Oracle Dump Source", "Value": str(dump_file or "oracle/inputs/"), "Parity_Assessment": "VERIFIED"},
         {"Metric": "Target PostgreSQL Host", "Value": f"{PGUSER}@{PGHOST}:{PGPORT}/{PGDATABASE}", "Parity_Assessment": "CONNECTED" if db_connected else "UNREACHABLE"},
         {"Metric": "Overall Migration Parity Verdict", "Value": verdict_label, "Parity_Assessment": "PASS" if is_overall_pass else "REVIEW_REQUIRED"},
         {"Metric": "Total Actionable Discrepancies", "Value": len(discrepancies), "Parity_Assessment": "ZERO" if len(discrepancies) == 0 else f"{len(discrepancies)} ISSUES"},
@@ -378,7 +378,7 @@ if __name__ == "__main__":
     parser.add_argument("--exact-counts", action="store_true", help="Perform exact live COUNT(*) queries instead of catalog approximations")
     parser.add_argument("--tables", help="Comma-separated tables to audit (e.g. brokeraccountdetail,transactions)")
     parser.add_argument("--schemas", help="Comma-separated schemas to audit (e.g. bss01001,bss01104)")
-    parser.add_argument("--file", help="Master Oracle SQL dump file path (defaults to inputs/oracle/oracle_dump/*.sql)")
+    parser.add_argument("--file", help="Master Oracle SQL dump file path (defaults to oracle/inputs/*.sql)")
     parser.add_argument("--bg", action="store_true", help="Run detached in background supervisor")
     args = parser.parse_args()
 

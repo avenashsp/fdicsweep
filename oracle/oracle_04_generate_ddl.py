@@ -174,7 +174,7 @@ def generate_partition_ddl(schema, table, part_rows):
 
 def extract_views_and_triggers_from_dump(dump_file=None):
     """
-    Scans the master Oracle SQL dump file in inputs/oracle_dump/ (or inputs/) to extract full VIEW and TRIGGER DDL blocks.
+    Scans the master Oracle SQL dump file in oracle/inputs/ to extract full VIEW and TRIGGER DDL blocks.
     Returns: (dict_of_views_by_owner, dict_of_triggers_by_owner)
     """
     if dump_file and Path(dump_file).exists():

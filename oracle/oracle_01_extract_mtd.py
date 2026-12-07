@@ -22,7 +22,7 @@ import argparse
 from pathlib import Path
 from sweep_common import (
     log_summary,
-    ORACLE_INPUTS_DIR, ORACLE_DUMP_DIR, ORACLE_REPORTS_DIR,
+    ORACLE_INPUTS_DIR, ORACLE_REPORTS_DIR,
     META_TABLES_CSV, META_CONSTRAINTS_CSV, META_INDEXES_CSV, META_PARTITIONS_CSV,
     META_TABLE_STATS_CSV, META_SEQUENCES_CSV, META_OBJECTS_CSV,
     get_logger, get_timestamp, get_db_name, generate_excel_report
@@ -559,29 +559,20 @@ def parse_table_ddl(text, default_owner="", source_file=""):
 def extract_metadata_from_master(sql_file_path=None, owners_filter=None):
     ts = get_timestamp()
 
-    # Locate master SQL file: prioritize inputs/oracle_dump/, fallback to inputs/
+    # Locate the master SQL dump: --file, else the *.sql / *.ddl / *.txt file(s) directly in oracle/inputs/
     master_files = []
     if sql_file_path:
         p = Path(sql_file_path)
         if p.exists():
             master_files = [p]
-    else:
-        # Check inputs/oracle_dump/ first
-        if ORACLE_DUMP_DIR.exists():
-            master_files = [f for f in (list(ORACLE_DUMP_DIR.glob("*.sql")) +
-                                       list(ORACLE_DUMP_DIR.glob("*.ddl")) +
-                                       list(ORACLE_DUMP_DIR.glob("*.txt")))
-                            if f.is_file() and f.name.lower() != "sweep_meta.sql"]
-        # Fallback to inputs/ excluding sweep_meta.sql
-        if not master_files and ORACLE_INPUTS_DIR.exists():
-            master_files = [f for f in (list(ORACLE_INPUTS_DIR.glob("*.sql")) +
-                                       list(ORACLE_INPUTS_DIR.glob("*.ddl")) +
-                                       list(ORACLE_INPUTS_DIR.glob("*.txt")))
-                            if f.is_file() and f.name.lower() != "sweep_meta.sql"]
+    elif ORACLE_INPUTS_DIR.exists():
+        master_files = [f for f in (list(ORACLE_INPUTS_DIR.glob("*.sql")) +
+                                    list(ORACLE_INPUTS_DIR.glob("*.ddl")) +
+                                    list(ORACLE_INPUTS_DIR.glob("*.txt"))) if f.is_file()]
 
     if not master_files:
-        logger.error(f"No Oracle SQL dump file found in {ORACLE_DUMP_DIR} or {ORACLE_INPUTS_DIR}!")
-        logger.info(f"Please place your Oracle SQL dump file in: {ORACLE_DUMP_DIR}")
+        logger.error(f"No Oracle SQL dump file found in {ORACLE_INPUTS_DIR}!")
+        logger.info(f"Please place your Oracle SQL dump file (oracle_master_ddl.sql) in: {ORACLE_INPUTS_DIR}")
         return False
 
     target_sql = master_files[0]

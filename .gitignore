@@ -50,3 +50,7 @@ sweep_latest.log
 
 # Generated hand-over document (base64 zip of the repo)
 package/
+
+# --- Input files: added locally, never committed ---
+oracle/inputs/
+vsam/inputs/

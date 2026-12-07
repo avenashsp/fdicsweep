@@ -75,7 +75,7 @@ ORACLE_LOGS_DIR = ORACLE_DIR / "logs"
 ORACLE_META_DIR = ORACLE_OUTPUTS_DIR / "oracle_metadata"
 ORACLE_PRE_LOAD_DIR = ORACLE_OUTPUTS_DIR / "pre_load"
 ORACLE_POST_LOAD_DIR = ORACLE_OUTPUTS_DIR / "post_load"
-ORACLE_DUMP_DIR = ORACLE_INPUTS_DIR / "oracle_dump" if (ORACLE_INPUTS_DIR / "oracle_dump").exists() else ORACLE_INPUTS_DIR
+ORACLE_DUMP_DIR = ORACLE_INPUTS_DIR            # the Oracle SQL dump (oracle_master_ddl.sql) sits directly in oracle/inputs/
 
 # Track-Specific Directories: VSAM (vsam/{inputs,outputs,reports,logs})
 VSAM_DIR = BASE_DIR / "vsam"

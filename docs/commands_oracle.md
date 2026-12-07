@@ -102,13 +102,13 @@ python3 sweep.py oracle extract --bg
 python3 sweep.py oracle extract --owners BSS01001,BSS01002
 
 # Specify a custom Oracle DDL dump file path
-python3 sweep.py oracle extract --file oracle/inputs/oracle_dump/oracle_master_ddl.sql
+python3 sweep.py oracle extract --file oracle/inputs/oracle_master_ddl.sql
 
 # Standalone module equivalent (run from the repository root):
 python3 -m oracle.oracle_01_extract_mtd --owners BSS01001 --bg
 ```
 
-* **Inputs**: `oracle/inputs/oracle_dump/*.sql` (or `--file`)
+* **Inputs**: `oracle/inputs/*.sql` (or `--file`)
 * **Outputs**: `oracle/outputs/oracle_metadata/oracle_01_metadata_{tables,constraints,indexes,partitions,table_stats,sequences,objects}.csv`
 * **Report**: `oracle/reports/<db>_oracle_01_extract_report_<timestamp>.xlsx`
 * **Log**: `oracle/logs/<db>_oracle_01_extract_<timestamp>.log`
@@ -329,7 +329,7 @@ python3 sweep.py oracle validate --schemas BSS01001
 python3 sweep.py oracle validate --tables BROKERACCOUNTDETAIL,SECURITYMASTER
 
 # Specify custom master Oracle SQL dump file (auto-extracts if metadata CSVs are missing)
-python3 sweep.py oracle validate --file oracle/inputs/oracle_dump/oracle_master_ddl.sql
+python3 sweep.py oracle validate --file oracle/inputs/oracle_master_ddl.sql
 
 # Standalone module equivalent (run from the repository root):
 python3 -m oracle.oracle_08_validate --exact-counts

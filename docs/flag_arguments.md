@@ -68,7 +68,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | Flag | Type | Default | Description | Example |
 | :--- | :--- | :--- | :--- | :--- |
 | `-h, --help` | flag | - | Show help message and exit | `python3 sweep.py oracle extract -h` |
-| `--file FILE` | string | `inputs/*.sql` | Specific master Oracle SQL dump file path | `--file oracle/inputs/oracle_dump/master_dump.sql` |
+| `--file FILE` | string | `inputs/*.sql` | Specific master Oracle SQL dump file path | `--file oracle/inputs/master_dump.sql` |
 | `--owners OWNERS`| string | all owners | Comma-separated Oracle schema owners to filter | `--owners BSS01001,BSS01104` |
 | `--bg` | flag | false | Run as detached background daemon *(CLI only)* | `python3 sweep.py oracle extract --bg` |
 
@@ -183,7 +183,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | `--exact-counts` | flag | false | Execute live `COUNT(*)` queries on PostgreSQL | `--exact-counts` |
 | `--tables TABLES`| string | all tables | Comma-separated tables to validate | `--tables BROKERACCOUNTDETAIL` |
 | `--schemas SCHEMAS`| string | all schemas | Comma-separated schemas to validate | `--schemas bss01001,bss01104` |
-| `--file FILE` | string | `inputs/*.sql` | Master Oracle SQL dump file | `--file oracle/inputs/oracle_dump/master_dump.sql` |
+| `--file FILE` | string | `inputs/*.sql` | Master Oracle SQL dump file | `--file oracle/inputs/master_dump.sql` |
 | `--bg` | flag | false | Run as detached background daemon *(CLI only)* | `python3 sweep.py oracle validate --bg` |
 
 ---

@@ -65,6 +65,8 @@ def repo(tmp_path, pg_db):
     shutil.copytree(ROOT, dst, ignore=shutil.ignore_patterns(
         ".git", "__pycache__", "outputs", "reports", "logs", ".pytest_cache", "tests", ".sweep_bg_jobs.json*", "sweep_latest.log"))
     (dst / "vsam" / "inputs" / "copybooks").mkdir(parents=True, exist_ok=True)
+    for wb in ("vsam_master_mapping.xlsx", "vsam_master_overrides.xlsx"):          # the real inputs are not in the repository
+        shutil.copy(ROOT / "tests" / "data" / wb, dst / "vsam" / "inputs" / wb)
     (dst / "vsam" / "inputs" / "copybooks" / "ACHFILE.txt").write_text(ACH_COPYBOOK)
     set_pkeys(dst, {"ACHFILE": "ach_acct_nbr,ach_korg", "BLKFUND": "blk_fund_id,blk_korg"})
     data = tmp_path / "data" / "batch"
@@ -406,12 +408,14 @@ BLK_COPYBOOK = """\
 """
 
 
-def test_every_mapping_table_exists_in_every_active_schema_even_without_an_s3_file(repo):
+def test_every_mapping_table_exists_in_every_active_schema_even_without_an_s3_file(repo, monkeypatch):
     repo_dir, data, env = repo
     (repo_dir / "vsam" / "inputs" / "copybooks" / "BLKFUND.txt").write_text(BLK_COPYBOOK)     # mapped to stg_blkfund_wrk_rec_v, no S3 file
     write_snapshot(data, "20240101", "A", range(1, 6), "x", 3)
     out = run_steps_collect(repo_dir, env, STEPS[:6])
+    import vsam.common_mapping as cmap
     from vsam.common_mapping import get_all_active_schemas
+    monkeypatch.setattr(cmap, "MASTER_MAPPING_FILE", repo_dir / "vsam" / "inputs" / "vsam_master_mapping.xlsx")    # the copy the steps used
     schemas = sorted(set(get_all_active_schemas()))
     assert len(schemas) == 10 and "bss01106" not in schemas and "bcs" in schemas                  # the 3 inactive schemas are excluded
     for table in ("stg_achfile_v", "stg_bcsxref_rec_v", "stg_blkfund_wrk_rec_v"):

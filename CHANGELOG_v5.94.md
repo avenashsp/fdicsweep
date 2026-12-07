@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - a column definition the parser cannot read is now logged as a warning instead of being dropped silently.
 - Tests: `tests/test_ddl_parser_inline.py`, `tests/test_check_env.py`; the VSAM tests set `pkey` in the copy of the workbook.
 
+### Inputs are not in the repository
+- `oracle/inputs/` and `vsam/inputs/` are no longer part of the repository (both are in `.gitignore`); add your own files after cloning: `oracle/inputs/oracle_master_ddl.sql`, `vsam/inputs/vsam_master_mapping.xlsx`, `vsam/inputs/vsam_master_overrides.xlsx`, `vsam/inputs/copybooks/`.
+- The Oracle dump moved from `oracle/inputs/oracle_dump/` to `oracle/inputs/` (`ORACLE_DUMP_DIR` is now `ORACLE_INPUTS_DIR`; Steps 01, 04, 08 and the docs follow). Step 01 no longer needs the `sweep_meta.sql` name filter.
+- Test copies of the two VSAM workbooks live in `tests/data/`.
+
 ### Packaging
 - The hand-over package leaves out the `inputs/` folders.
 
