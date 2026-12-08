@@ -240,7 +240,7 @@ def _failed(error, sec=0.0, **extra):
 
 def load_single_file(job, worker_id, region=AWS_REGION, dry_run=False, max_rejects=DEFAULT_MAX_REJECTS,
                      fast_bulk=False, trigger_mode="replica", chunk_rows=DEFAULT_CHUNK_ROWS, chunk_min_mb=DEFAULT_CHUNK_MIN_MB,
-                     staging="auto", staging_min_mb=DEFAULT_STAGING_MIN_MB, delta_rows=None, plain_insert=False, skip_batches=0):
+                     staging="auto", staging_min_mb=DEFAULT_STAGING_MIN_MB, delta_rows=None, plain_insert=False, skip_batches=0, stop_after_batches=0):
     """
     Loads one S3 file in ONE database transaction (see oracle_06_pipeline for the steps).
     Bad rows are rejected and reported; the file fails (and rolls back completely) only when the number of
@@ -285,8 +285,8 @@ def load_single_file(job, worker_id, region=AWS_REGION, dry_run=False, max_rejec
         chunked = (not use_fast) and chunk_rows > 0 and size_mb_val >= chunk_min_mb
         delta_rows = delta_batch_rows() if delta_rows is None else delta_rows
         delta = delta_applicable(plan, chunked, delta_rows)
-        if (plain_insert or skip_batches) and not delta:
-            logger.warning(f"[Worker {worker_id}] {name}: --plain-insert / --skip-batches only apply to batched loads (a big file whose table has a "
+        if (plain_insert or skip_batches or stop_after_batches) and not delta:
+            logger.warning(f"[Worker {worker_id}] {name}: --plain-insert / --skip-batches / --stop-after-batches only apply to batched loads (a big file whose table has a "
                            f"primary / unique key); this file is loaded the normal way")
         # where the big staging tables live: temp tables (instance-local disk) or UNLOGGED tables in sweep_stage
         stage_mode, stage_why = choose_staging(staging, staging_min_mb, size_mb_val)
@@ -321,7 +321,7 @@ def load_single_file(job, worker_id, region=AWS_REGION, dry_run=False, max_rejec
                 return run_delta_load(
                     uri=uri, schema=schema, table=table, header_cols=header_cols, meta=meta, plan=plan, trigger_mode=trigger_mode,
                     max_rejects=max_rejects, log_sql=log_sql, argv=stream_argv(uri, region), chunk_rows=chunk_rows, batch_rows=delta_rows,
-                    plain_insert=plain_insert, skip_batches=skip_batches, options=load_options, label=f"[Worker {worker_id}] {name}", log=logger,
+                    plain_insert=plain_insert, skip_batches=skip_batches, stop_after_batches=stop_after_batches, options=load_options, label=f"[Worker {worker_id}] {name}", log=logger,
                     on_chunk=lambda ci, n: logger.info(f"[Worker {worker_id}] {name}: chunk {ci} streamed ({n:,} rows)"))
         elif chunked:
             # one transaction; the rows are staged chunk by chunk, which keeps memory and sort work chunk-sized. (The DISK
@@ -389,7 +389,7 @@ def load_single_file(job, worker_id, region=AWS_REGION, dry_run=False, max_rejec
 def run_stream_load(workers=DEFAULT_WORKERS, tables_filter=None, exclude_tables=None, file_uri=None, filename=None, limit_files=None, max_size_mb=None, min_size_mb=None, dry_run=False, gate_pass=False, reload=False,
                     max_rejects=DEFAULT_MAX_REJECTS, fast_bulk=False, trigger_mode="auto",
                     chunk_rows=DEFAULT_CHUNK_ROWS, chunk_min_mb=DEFAULT_CHUNK_MIN_MB, staging=None, staging_min_mb=None,
-                    plain_insert=False, skip_batches=0):
+                    plain_insert=False, skip_batches=0, stop_after_batches=0):
     ts = get_timestamp()
     staging, staging_min_mb = staging_settings(staging, staging_min_mb)      # flag > SWEEP_STAGING* env > default
     delta_rows = delta_batch_rows()                                          # SWEEP_DELTA_BATCH_ROWS (0 = no batched loads)
@@ -599,7 +599,7 @@ def run_stream_load(workers=DEFAULT_WORKERS, tables_filter=None, exclude_tables=
                                     fast_bulk=fast_bulk, trigger_mode=trigger_mode,
                                     chunk_rows=chunk_rows, chunk_min_mb=chunk_min_mb,
                                     staging=staging, staging_min_mb=staging_min_mb, delta_rows=delta_rows,
-                                    plain_insert=plain_insert, skip_batches=skip_batches)
+                                    plain_insert=plain_insert, skip_batches=skip_batches, stop_after_batches=stop_after_batches)
                 futures[f] = job
 
             for future in as_completed(futures):
@@ -716,7 +716,7 @@ def run_stream_load(workers=DEFAULT_WORKERS, tables_filter=None, exclude_tables=
         ("  - inserted", total_inserted),
         ("  - updated (value changed)", total_updated),
         ("unchanged (identical, not touched)", total_unchanged),
-        *([("in skipped batches (--skip-batches, assumed already loaded)", total_skipped_rows)] if total_skipped_rows else []),
+        *([("in batches not loaded (--skip-batches: assumed already loaded; --stop-after-batches: left for later)", total_skipped_rows)] if total_skipped_rows else []),
         ("rejected (see Rejected_Rows sheet)", total_rejected),
         ("duplicates dropped", total_dups),
         "Performance",
@@ -748,6 +748,9 @@ if __name__ == "__main__":
     parser.add_argument("--skip-batches", type=int, default=0, metavar="N",
                         help="Batched (delta) loads: do not load the first N batches - they are known to be committed by an earlier run of this file "
                              "(same file and SWEEP_DELTA_BATCH_ROWS). Use with --filename; applies to every batched file of the run")
+    parser.add_argument("--stop-after-batches", type=int, default=0, metavar="N",
+                        help="Batched (delta) loads: stop after batch N; the later batches are not loaded (counted as skipped). With --skip-batches "
+                             "this loads a range of batches. Use with --filename; applies to every batched file of the run")
     parser.add_argument("--max-rejects", type=int, default=DEFAULT_MAX_REJECTS,
                         help=f"Fail (and roll back) a file when this many rows are rejected (default {DEFAULT_MAX_REJECTS} = never; only technical errors fail a file)")
     parser.add_argument("--fast-bulk", action="store_true",
@@ -772,6 +775,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.skip_batches < 0:
         parser.error("--skip-batches must be 0 or more")
+    if args.stop_after_batches < 0:
+        parser.error("--stop-after-batches must be 0 or more")
 
     tables = {t.strip().upper() for t in args.tables.split(",")} if args.tables else None
     exclude_tbls = {t.strip().upper() for t in args.exclude_tables.split(",")} if args.exclude_tables else None
@@ -796,5 +801,6 @@ if __name__ == "__main__":
         staging_min_mb=args.staging_min_mb,
         plain_insert=args.plain_insert,
         skip_batches=args.skip_batches,
+        stop_after_batches=args.stop_after_batches,
     )
     sys.exit(0 if ok else 1)

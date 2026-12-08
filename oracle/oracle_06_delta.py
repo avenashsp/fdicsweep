@@ -204,17 +204,30 @@ def plain_insert_statements(tgt, header_cols, identity, stg, sfx, key_cols):
             f"INSERT INTO _c SELECT 'left{sfx}', count(*) FROM {stg};\n"]
 
 
-def skipped_predicate(plan, meta, bounds, skip):
-    """WHERE condition selecting the first `skip` batches (NULL-key rows belong to the first batch)."""
+def skipped_predicate(plan, meta, bounds, skip, stop=None):
+    """
+    WHERE condition selecting the rows of the batches that are NOT loaded: the first `skip` batches and, when `stop` is given,
+    every batch after the first `stop` (the loaded batches are skip+1 .. stop, 1-based). NULL-key rows belong to the first batch.
+    """
     kc = plan["arbiter"]["cols"]
-    vals = ", ".join(f"{lit(v)}::{meta['columns'][c]['type']}" for c, v in zip(kc, bounds[skip - 1]))
-    return f"(NOT ({_notnull(kc)}) OR ({_key(kc)}) < ({vals}))"
+    total = len(bounds) + 1
+    stop = total if not stop or stop > total else stop
+
+    def bound(k):
+        return "(" + ", ".join(f"{lit(v)}::{meta['columns'][c]['type']}" for c, v in zip(kc, bounds[k])) + ")"
+    tup = f"({_key(kc)})"
+    parts = []
+    if skip:
+        parts.append(f"(NOT ({_notnull(kc)}) OR {tup} < {bound(skip - 1)})")
+    if stop < total:
+        parts.append(f"({_notnull(kc)} AND {tup} >= {bound(stop - 1)})")
+    return " OR ".join(parts) if parts else "FALSE"
 
 
-def skipped_sql(plan, meta, bounds, skip, names):
+def skipped_sql(plan, meta, bounds, skip, names, stop=None):
     """Counts the rows of the skipped batches; they are reported as `skipped` (counted as batch input, so the check holds)."""
     n = names.cnt
-    pred = skipped_predicate(plan, meta, bounds, skip)
+    pred = skipped_predicate(plan, meta, bounds, skip, stop)
     return (_HEADER + f"INSERT INTO {n} SELECT 'skipped', count(*) FROM {names.all} WHERE {pred};\n"
             f"INSERT INTO {n} SELECT 'bin|skipped', n FROM {n} WHERE k = 'skipped';\n")
 
@@ -367,7 +380,7 @@ def finish_sql(schema, table, uri, names, max_rejects, log_sql):
 # the orchestrator
 # -----------------------------------------------------------------------------
 def run_delta_load(*, uri, schema, table, header_cols, meta, plan, trigger_mode, max_rejects, log_sql, argv, chunk_rows,
-                   batch_rows, options, label, log, on_chunk=None, work_mem=None, plain_insert=False, skip_batches=0):
+                   batch_rows, options, label, log, on_chunk=None, work_mem=None, plain_insert=False, skip_batches=0, stop_after_batches=0):
     """
     Runs the four phases (see the module docstring). Returns the CompletedProcess of the step that ended the load: the finishing
     script on success (its stdout carries the counts / reject echo), otherwise the step that failed (stderr gets a note about the
@@ -426,20 +439,29 @@ def run_delta_load(*, uri, schema, table, header_cols, meta, plan, trigger_mode,
             log.info(f"{label}: plain insert mode - every batch inserts its rows sorted by {', '.join(order)} with ON CONFLICT "
                      f"DO NOTHING; only the rows that clash are probed and upserted")
         n_skip = 0
-        if skip_batches:
-            if skip_batches >= total:
-                return stop(subprocess.CompletedProcess([], 1, "", f"--skip-batches {skip_batches}: the file has only {total} batch(es) "
-                                                               f"(of {batch_rows:,} rows); nothing would be left to load"))
-            res = run(skipped_sql(plan, meta, bounds, skip_batches, names), "count skipped batches")
+        last = total if not stop_after_batches or stop_after_batches >= total else stop_after_batches     # last batch to load (1-based)
+        if skip_batches >= last:
+            what = (f"--skip-batches {skip_batches} with --stop-after-batches {stop_after_batches}" if stop_after_batches
+                    else f"--skip-batches {skip_batches}")
+            return stop(subprocess.CompletedProcess([], 1, "", f"{what}: the file has only {total} batch(es) (of {batch_rows:,} rows); "
+                                                               f"nothing would be left to load"))
+        if skip_batches or last < total:
+            res = run(skipped_sql(plan, meta, bounds, skip_batches, names, last), "count skipped batches")
             if res.returncode != 0:
                 return stop(res)
             n_skip = int(run_psql(f"SELECT n FROM {names.cnt} WHERE k = 'skipped'", tuples_only=True, unaligned=True) or 0)
-            log.info(f"{label}: skipping batches 1-{skip_batches} of {total} ({n_skip:,} rows): assumed committed by an earlier run of "
-                     f"this file, not loaded and not checked again")
+            if skip_batches:
+                log.info(f"{label}: skipping batches 1-{skip_batches} of {total}: assumed committed by an earlier run of this file, "
+                         f"not loaded and not checked again")
+            if last < total:
+                log.warning(f"{label}: PARTIAL LOAD - only batches {skip_batches + 1}-{last} of {total} are loaded (--stop-after-batches "
+                            f"{stop_after_batches}); batches {last + 1}-{total} are not loaded. The file is recorded as loaded: load "
+                            f"the rest later with --skip-batches {last}")
+            log.info(f"{label}: {n_skip:,} rows are in batches that this run does not load")
 
         modes = {"plain insert": 0, "probe + upsert": 0}
         t_batches, rows_done = time.time(), 0
-        for i in range(skip_batches, total):
+        for i in range(skip_batches, last):
             res = run(batch_sql(schema, table, header_cols, meta, plan, trigger_mode, names, bounds, i, total, work_mem,
                                 plain=plain_insert, order=order), f"batch {i + 1}/{total}" + (" (plain insert)" if plain_insert else ""))
             if res.returncode != 0:
@@ -455,14 +477,14 @@ def run_delta_load(*, uri, schema, table, header_cols, meta, plan, trigger_mode,
                      f"{c.get('updated', 0):,} updated, {c.get('unchanged', 0):,} unchanged, {c.get('rejected', 0):,} rejected, "
                      f"{c.get('dup', 0):,} superseded/duplicate")
             rows_done += c.get("bin", 0)
-            log.info(f"{label}: {eta_text(i + 1 - skip_batches, total - skip_batches, time.time() - t_batches, rows_done, n_all - n_skip if skip_batches else n_all)}")
+            log.info(f"{label}: {eta_text(i + 1 - skip_batches, last - skip_batches, time.time() - t_batches, rows_done, n_all - n_skip)}")
 
         res = run(finish_sql(schema, table, uri, names, max_rejects, log_sql), "finish")
         if res.returncode != 0:
             return stop(res, f"All {total} batch(es) are committed in {schema}.{table}, but the final check failed; the file is not "
                              f"marked as loaded - load it again.")
         res.batches = total
-        res.batch_modes = {**{k: v for k, v in modes.items() if v}, **({"skipped": skip_batches} if skip_batches else {})}
+        res.batch_modes = {**{k: v for k, v in modes.items() if v}, **({"skipped": skip_batches + (total - last)} if skip_batches or last < total else {})}
         log.info(f"{label}: batches by mode - " + ", ".join(f"{k}: {v}" for k, v in res.batch_modes.items()))
         return res
     except BaseException:

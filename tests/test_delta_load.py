@@ -445,4 +445,27 @@ def test_skip_batches_beyond_the_last_batch_fails_and_leaves_nothing(gz_file):
 
 def test_the_flags_are_exposed_on_oracle_load_data():
     out = subprocess.run([sys.executable, "sweep.py", "oracle", "load-data", "--help"], cwd=ROOT, capture_output=True, text=True).stdout
-    assert "--plain-insert" in out and "--skip-batches" in out
+    assert "--plain-insert" in out and "--skip-batches" in out and "--stop-after-batches" in out
+
+
+def test_stop_after_batches_loads_only_the_first_batches_and_the_rest_follows_with_skip_batches(gz_file):
+    for n in ("single", "delta"):
+        _t("ds", n, DDL_AK)
+    a = _single(gz_file, "a.csv.gz", BODY12, "ds", "single")
+    b = _delta(gz_file, "b.csv.gz", BODY12, "ds", "delta", plain_insert=True, stop_after_batches=1)        # batches 1 of 3
+    assert b.status == "SUCCESS", b.error
+    assert (b.inserted, b.skipped, b.read) == (4, 8, 12) and _q("SELECT max(id) FROM ds.delta") == "4"
+    assert b.read == b.inserted + b.updated + b.unchanged + b.rejected + b.duplicates + b.skipped
+    assert _modes(b) == {"plain insert": "1", "skipped": "2"}
+    m = _delta(gz_file, "m.csv.gz", BODY12, "ds", "delta", plain_insert=True, skip_batches=1, stop_after_batches=2)   # the middle batch only
+    assert (m.status, m.inserted, m.skipped) == ("SUCCESS", 4, 8) and _q("SELECT max(id) FROM ds.delta") == "8"
+    r = _delta(gz_file, "r.csv.gz", BODY12, "ds", "delta", plain_insert=True, skip_batches=2)            # the rest
+    assert (r.status, r.inserted, r.skipped) == ("SUCCESS", 4, 8)
+    assert _state("ds", "delta") == _state("ds", "single")
+
+
+def test_stop_after_batches_not_above_skip_batches_fails_and_leaves_nothing(gz_file):
+    _t("ds", "delta", DDL_AK)
+    b = _delta(gz_file, "b.csv.gz", BODY12, "ds", "delta", skip_batches=2, stop_after_batches=2)
+    assert b.status == "FAILED" and "nothing would be left to load" in b.error
+    assert _q("SELECT count(*) FROM ds.delta") == "0" and _no_stage_tables() == "0"
