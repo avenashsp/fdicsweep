@@ -153,6 +153,22 @@ def parse_env_line(line):
     return (key, val) if key else None
 
 
+def find_oracle_dump(explicit=None):
+    """
+    The Oracle SQL dump: `explicit` if it exists, else oracle_master_ddl.sql in oracle/inputs/, else the first *.sql / *.ddl /
+    *.txt file there (sorted by name). Returns a Path or None.
+    """
+    if explicit and Path(explicit).exists():
+        return Path(explicit)
+    if not ORACLE_INPUTS_DIR.exists():
+        return None
+    files = sorted(f for ext in ("*.sql", "*.ddl", "*.txt") for f in ORACLE_INPUTS_DIR.glob(ext) if f.is_file())
+    for f in files:
+        if f.name.lower() == "oracle_master_ddl.sql":
+            return f
+    return files[0] if files else None
+
+
 ENV_HIDDEN_PREFIXES = ("PG", "AWS_")                       # database and AWS settings are not listed by `sweep.py check`
 ENV_HIDDEN_NAMES = {"ORACLE_S3_BUCKET", "VSAM_S3_BUCKET", "S3_BUCKET"}
 ENV_SECRET_WORDS = ("PASSWORD", "SECRET", "TOKEN", "CREDENTIAL")

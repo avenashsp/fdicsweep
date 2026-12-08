@@ -28,8 +28,7 @@ from itertools import groupby
 from collections import defaultdict
 from sweep_common import (
     log_summary,
-    ORACLE_INPUTS_DIR,
-    ORACLE_DUMP_DIR,
+    find_oracle_dump,
     ORACLE_PRE_LOAD_DIR,
     ORACLE_POST_LOAD_DIR,
     ORACLE_REPORTS_DIR,
@@ -180,20 +179,9 @@ def extract_views_and_triggers_from_dump(dump_file=None):
     if dump_file and Path(dump_file).exists():
         target_sql = Path(dump_file)
     else:
-        candidates = []
-        if ORACLE_DUMP_DIR.exists():
-            candidates = [f for f in (list(ORACLE_DUMP_DIR.glob("*.sql")) +
-                                     list(ORACLE_DUMP_DIR.glob("*.ddl")) +
-                                     list(ORACLE_DUMP_DIR.glob("*.txt")))
-                          if f.is_file()]
-        if not candidates and ORACLE_INPUTS_DIR.exists():
-            candidates = [f for f in (list(ORACLE_INPUTS_DIR.glob("*.sql")) +
-                                     list(ORACLE_INPUTS_DIR.glob("*.ddl")) +
-                                     list(ORACLE_INPUTS_DIR.glob("*.txt")))
-                          if f.is_file()]
-        if not candidates:
+        target_sql = find_oracle_dump()
+        if not target_sql:
             return {}, {}
-        target_sql = candidates[0]
 
     views_by_owner = defaultdict(list)
     triggers_by_owner = defaultdict(list)

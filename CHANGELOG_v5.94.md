@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - a column definition the parser cannot read is now logged as a warning instead of being dropped silently.
 - Tests: `tests/test_ddl_parser_inline.py`, `tests/test_check_env.py`; the VSAM tests set `pkey` in the copy of the workbook.
 
+### Fixes (Step 01)
+- **`oracle extract` crashed with `dict contains fields not in fieldnames: 'check_condition'`** when the dump had a `CREATE TABLE` with inline keys before the first `ALTER TABLE ... ADD CONSTRAINT`: the CSV writers took their columns from the first row. They now use the fixed header of each file (missing values blank), and the inline-constraint rows carry `check_condition`.
+- **A leftover `sweep_meta.sql` in `oracle/inputs/` was read as the Oracle dump.** Steps 01, 04 and 08 now use one finder (`find_oracle_dump`): `--file`, else `oracle_master_ddl.sql`, else the first `*.sql` / `*.ddl` / `*.txt` in `oracle/inputs/`.
+
 ### Inputs are not in the repository
 - `oracle/inputs/` and `vsam/inputs/` are no longer part of the repository (both are in `.gitignore`); add your own files after cloning: `oracle/inputs/oracle_master_ddl.sql`, `vsam/inputs/vsam_master_mapping.xlsx`, `vsam/inputs/vsam_master_overrides.xlsx`, `vsam/inputs/copybooks/`.
 - The Oracle dump moved from `oracle/inputs/oracle_dump/` to `oracle/inputs/` (`ORACLE_DUMP_DIR` is now `ORACLE_INPUTS_DIR`; Steps 01, 04, 08 and the docs follow). Step 01 no longer needs the `sweep_meta.sql` name filter.

@@ -75,8 +75,7 @@ from sweep_common import (
     META_SEQUENCES_CSV,
     META_TABLE_STATS_CSV,
     META_TABLES_CSV,
-    ORACLE_DUMP_DIR,
-    ORACLE_INPUTS_DIR,
+    find_oracle_dump,
     ORACLE_OUTPUTS_DIR,
     ORACLE_REPORTS_DIR,
     PGDATABASE,
@@ -118,10 +117,7 @@ def load_or_extract_metadata(dump_file=None, owners_filter=None):
         if dump_file and Path(dump_file).exists():
             target_dump = Path(dump_file)
         else:
-            candidates = list(ORACLE_INPUTS_DIR.glob("*.sql")) + (list(ORACLE_DUMP_DIR.glob("*.sql")) if ORACLE_DUMP_DIR != ORACLE_INPUTS_DIR else [])
-            valid_candidates = [c for c in candidates if c.name != "sweep_meta.sql"]
-            if valid_candidates:
-                target_dump = valid_candidates[0]
+            target_dump = find_oracle_dump()
 
         if target_dump:
             logger.info(f"Auto-extracting metadata from master dump: {target_dump}...")

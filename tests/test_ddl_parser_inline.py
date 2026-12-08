@@ -48,3 +48,55 @@ def test_a_column_the_parser_cannot_read_is_reported(caplog):
     caplog.set_level(logging.WARNING)
     p.parse_table_ddl('CREATE TABLE H.A (id NUMBER, @@@ broken)', "H", "x.sql")
     assert "column definition not understood" in caplog.text and "broken" in caplog.text
+
+
+# ----------------------------------------------------------------------------- Step 01 end to end (dump with inline + ALTER constraints)
+DUMP = """CREATE TABLE "HR"."EMP" (
+    "ID" NUMBER PRIMARY KEY,
+    "NAME" VARCHAR2(20) NOT NULL ENABLE
+);
+CREATE TABLE "HR"."DEPT" (
+    "DID" NUMBER,
+    "DNAME" VARCHAR2(20)
+);
+ALTER TABLE "HR"."DEPT" ADD CONSTRAINT "PK_DEPT" PRIMARY KEY ("DID");
+ALTER TABLE "HR"."DEPT" MODIFY ("DNAME" NOT NULL ENABLE);
+ALTER TABLE "HR"."EMP" ADD CONSTRAINT "CK_EMP" CHECK (ID > 0);
+"""
+
+
+def _step1_env(monkeypatch, tmp_path, files):
+    import sweep_common as sc
+    inp = tmp_path / "inputs"
+    inp.mkdir()
+    for name, text in files.items():
+        (inp / name).write_text(text)
+    out = tmp_path / "meta"
+    out.mkdir()
+    monkeypatch.setattr(sc, "ORACLE_INPUTS_DIR", inp)
+    monkeypatch.setattr(p, "ORACLE_INPUTS_DIR", inp)
+    for attr in ("META_TABLES_CSV", "META_CONSTRAINTS_CSV", "META_INDEXES_CSV", "META_PARTITIONS_CSV", "META_TABLE_STATS_CSV",
+                 "META_SEQUENCES_CSV", "META_OBJECTS_CSV"):
+        if hasattr(p, attr):
+            monkeypatch.setattr(p, attr, out / getattr(p, attr).name)
+    monkeypatch.setattr(p, "ORACLE_REPORTS_DIR", tmp_path)
+    return inp, out
+
+
+def test_extract_writes_the_constraints_csv_when_create_table_and_alter_rows_differ(monkeypatch, tmp_path):
+    import csv
+    inp, out = _step1_env(monkeypatch, tmp_path, {"oracle_master_ddl.sql": DUMP})
+    assert p.extract_metadata_from_master() is not False
+    rows = list(csv.DictReader(open(out / "oracle_01_metadata_constraints.csv")))
+    assert {(r["table_name"], r["ctype"], r["columns"]) for r in rows} >= {
+        ("EMP", "P", "ID"), ("DEPT", "P", "DID"), ("DEPT", "NOT_NULL", "DNAME"), ("EMP", "NOT_NULL", "NAME")}
+    assert all("check_condition" in r for r in rows)
+
+
+def test_a_leftover_sweep_meta_sql_in_inputs_does_not_win_over_the_dump(monkeypatch, tmp_path):
+    import sweep_common as sc
+    inp, out = _step1_env(monkeypatch, tmp_path, {"sweep_meta.sql": "CREATE SCHEMA x;\n", "oracle_master_ddl.sql": DUMP})
+    assert sc.find_oracle_dump().name == "oracle_master_ddl.sql"
+    assert sc.find_oracle_dump(inp / "sweep_meta.sql").name == "sweep_meta.sql"          # an explicit --file always wins
+    (inp / "oracle_master_ddl.sql").unlink()
+    assert sc.find_oracle_dump().name == "sweep_meta.sql"                                 # no name filter: any file when there is no dump name

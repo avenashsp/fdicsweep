@@ -22,7 +22,7 @@ import argparse
 from pathlib import Path
 from sweep_common import (
     log_summary,
-    ORACLE_INPUTS_DIR, ORACLE_REPORTS_DIR,
+    ORACLE_INPUTS_DIR, ORACLE_REPORTS_DIR, find_oracle_dump,
     META_TABLES_CSV, META_CONSTRAINTS_CSV, META_INDEXES_CSV, META_PARTITIONS_CSV,
     META_TABLE_STATS_CSV, META_SEQUENCES_CSV, META_OBJECTS_CSV,
     get_logger, get_timestamp, get_db_name, generate_excel_report
@@ -529,6 +529,7 @@ def parse_table_ddl(text, default_owner="", source_file=""):
             "ref_owner": cn["ref_owner"],
             "ref_table": cn["ref_table"],
             "ref_columns": cn["ref_columns"],
+            "check_condition": cn.get("check_condition", ""),
             "source_file": source_file
         })
 
@@ -559,16 +560,9 @@ def parse_table_ddl(text, default_owner="", source_file=""):
 def extract_metadata_from_master(sql_file_path=None, owners_filter=None):
     ts = get_timestamp()
 
-    # Locate the master SQL dump: --file, else the *.sql / *.ddl / *.txt file(s) directly in oracle/inputs/
-    master_files = []
-    if sql_file_path:
-        p = Path(sql_file_path)
-        if p.exists():
-            master_files = [p]
-    elif ORACLE_INPUTS_DIR.exists():
-        master_files = [f for f in (list(ORACLE_INPUTS_DIR.glob("*.sql")) +
-                                    list(ORACLE_INPUTS_DIR.glob("*.ddl")) +
-                                    list(ORACLE_INPUTS_DIR.glob("*.txt"))) if f.is_file()]
+    # Locate the master SQL dump: --file, else oracle_master_ddl.sql (or the first *.sql / *.ddl / *.txt) in oracle/inputs/
+    found = find_oracle_dump(sql_file_path)
+    master_files = [found] if found else []
 
     if not master_files:
         logger.error(f"No Oracle SQL dump file found in {ORACLE_INPUTS_DIR}!")
@@ -766,14 +760,11 @@ def extract_metadata_from_master(sql_file_path=None, owners_filter=None):
     # Write the 7 required metadata CSV files in outputs/oracle_metadata/
     # -------------------------------------------------------------------------
     def write_csv(filepath, data, default_header):
+        # the fixed header decides the columns (missing values stay blank); the rows of the different parsers need not agree
         with open(filepath, "w", newline="", encoding="utf-8") as out_f:
-            if data:
-                writer = csv.DictWriter(out_f, fieldnames=list(data[0].keys()))
-                writer.writeheader()
-                writer.writerows(data)
-            else:
-                writer = csv.writer(out_f)
-                writer.writerow(default_header)
+            writer = csv.DictWriter(out_f, fieldnames=default_header, restval="")
+            writer.writeheader()
+            writer.writerows(data)
         logger.info(f"Saved: {filepath.name} ({len(data)} rows)")
 
     write_csv(META_TABLES_CSV, tables_list,
