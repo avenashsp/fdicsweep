@@ -29,6 +29,9 @@ from sweep_common import (
     get_db_name,
     generate_excel_report,
     run_psql,
+    run_psql_script,
+    log_stall,
+    stall_seconds,
     query_db_rows,
     query_db_dicts,
     PGHOST,
@@ -240,12 +243,25 @@ def sync_identity_sequences():
     except DB_ERRORS as e:
         logger.warning(f"Could not synchronize identity sequences: {e}")
 
-def apply_post_load(stages_to_run=None, schemas_filter=None, only_loaded=False):
+def run_object_statement(sql, pg_opts, what):
+    """
+    Runs one object statement (primary key, index, ...) with NO time limit: a build on a multi-billion-row table can take hours.
+    Every SWEEP_STALL_WARN_MIN minutes (default 20) it logs what the database sessions are doing (wait event, blocker), so a
+    statement that waits on a lock or does nothing is visible. Raises RuntimeError with the database error on failure.
+    """
+    res = run_psql_script(sql, options=pg_opts, timeout=0, stall_after=stall_seconds(),
+                          on_stall=lambda idle: log_stall(logger, what, idle))
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout or f"psql exited with {res.returncode}").strip())
+
+
+def apply_post_load(stages_to_run=None, schemas_filter=None, only_loaded=False, tables_filter=None, exclude_tables=None):
     """
     Executes post-load scripts selectively:
       - By default, creates objects for ALL tables.
       - Skips objects that already exist in the PostgreSQL catalog (safe idempotency).
       - If only_loaded=True, restricts creation to tables where data has been loaded.
+      - tables_filter / exclude_tables: sets of lower-case `table` or `schema.table` names to include / leave out.
     """
     ts = get_timestamp()
     if not has_db_auth():
@@ -314,6 +330,12 @@ def apply_post_load(stages_to_run=None, schemas_filter=None, only_loaded=False):
                     continue
 
                 target_table_id = f"{s_name}.{t_name}" if t_name else ""
+
+                # table filter (--tables / --exclude-tables); objects without a table (views) are matched by their own name
+                if tables_filter or exclude_tables:
+                    names = {str(t_name or o_name).lower(), f"{s_name}.{t_name or o_name}".lower()}
+                    if (tables_filter and not (names & tables_filter)) or (exclude_tables and names & exclude_tables):
+                        continue
 
                 # -------------------------------------------------------------
                 # RULE 0: Do not validate CHECK constraints (skipped by policy)
@@ -465,7 +487,7 @@ def apply_post_load(stages_to_run=None, schemas_filter=None, only_loaded=False):
                         if stage_code == "indexes":
                             pg_opts += " -c maintenance_work_mem=2GB -c max_parallel_maintenance_workers=4"
 
-                        run_psql(stmt_sql, extra_env={"PGOPTIONS": pg_opts})
+                        run_object_statement(stmt_sql, pg_opts, f"{obj_type} {o_name} on {s_name}.{t_name or '-'}")
                         obj_sec = round(time.time() - obj_t0, 2)
                         applied_count += 1
 
@@ -645,10 +667,14 @@ if __name__ == "__main__":
                         help="Stage: pk (PK/Unique), alter (Check & Alter constraints), index (Concurrent indexes), fk (Foreign keys), validate (FK validate), views (Views), triggers (Triggers), all (default)")
     parser.add_argument("--schemas", help="Comma-separated schemas to process")
     parser.add_argument("--only-loaded", action="store_true", help="Only load objects for tables where data has been loaded (default: load for all tables)")
+    parser.add_argument("--tables", help="Comma-separated tables to process (table or schema.table); default: every table")
+    parser.add_argument("--exclude-tables", help="Comma-separated tables to leave out (table or schema.table)")
     args = parser.parse_args()
 
     stages = [args.stage] if args.stage != "all" else None
     schemas = {s.strip().lower() for s in args.schemas.split(",")} if args.schemas else None
 
-    ok = apply_post_load(stages_to_run=stages, schemas_filter=schemas, only_loaded=args.only_loaded)
+    tables = {t.strip().lower() for t in args.tables.split(",") if t.strip()} if args.tables else None
+    exclude = {t.strip().lower() for t in args.exclude_tables.split(",") if t.strip()} if args.exclude_tables else None
+    ok = apply_post_load(stages_to_run=stages, schemas_filter=schemas, only_loaded=args.only_loaded, tables_filter=tables, exclude_tables=exclude)
     sys.exit(0 if ok else 1)

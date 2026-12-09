@@ -38,10 +38,17 @@ SWEEP UNIFIED PRE-FLIGHT ENVIRONMENT & CONNECTIVITY CHECK (v5.94)
 [+] AWS CLI Check --------------- SUCCESS
 
 [+] Environment file ------------ /home/ec2-user/fdicsweep/sweep.env
-    ORACLE_WORKERS=4
-    VSAM_WORKERS=4
-    SWEEP_STAGING=cluster  (shell)
-    MY_API_TOKEN=****
+
+  Workers & tools
+[+] ORACLE_WORKERS -------------- 4  (env file)
+[+] VSAM_WORKERS ---------------- 4  (env file)
+  ...
+  Oracle Step 06 - staging & batches
+[+] SWEEP_STAGING --------------- cluster  (shell)
+[+] SWEEP_STAGING_MIN_MB -------- 256  (env file)
+  ...
+  Other variables of the env file
+[+] MY_API_TOKEN ---------------- ****
 
 [+] Workstation Dirs ------------ /home/ec2-user/fdicsweep
 [+] sweep_meta.sql -------------- AVAILABLE (/home/ec2-user/fdicsweep/sweep_meta.sql)
@@ -265,7 +272,9 @@ The end-of-step SUMMARY of `vsam_07_load_data` shows: files (loaded / failed / s
 
 ## Step 06 reject reporting and end-of-step summary (v5.8.8)
 
-`oracle/reports/oracle_06_load_data_*.xlsx` and `vsam/reports/*_vsam_07_load_data_report_*.xlsx` have the sheets `Reject_Summary` (file, table, reason, detail, row count) and `Rejected_Rows` (record number, reason, detail, row as JSON, up to 10,000 rows; all rows are kept in `sweep_ctl.load_rejects`). Oracle's `File_Execution_Details` carries `load_level`, `load_path` (`fast bulk` / `staged` / `staged, chunked`), `rows_read`, `rows_inserted`, `rows_updated`, `rows_unchanged`, `rows_rejected`, `duplicates_dropped`; the VSAM `LoadSummary` carries `inserted`, `updated`, `unchanged`, `skipped recs`, `rejected by reason`, `duplicates dropped`.
+A batched Oracle load (`--plain-insert`, `--skip-batches`, `--stop-after-batches`) adds the line `in batches not loaded (--skip-batches: assumed already loaded; --stop-after-batches: left for later)` to the Step 06 SUMMARY; those rows are counted as `skipped`, so `read = inserted + updated + unchanged + rejected + duplicates + skipped` still reconciles. The log shows each batch as `batch i/N committed (plain insert, X rows left for probe + upsert)` or `(probe + upsert)`, a `PARTIAL LOAD` warning when `--stop-after-batches` ended the run early, and the batches by mode at the end of the file.
+
+`oracle/reports/oracle_06_load_data_*.xlsx` and `vsam/reports/*_vsam_07_load_data_report_*.xlsx` have the sheets `Reject_Summary` (file, table, reason, detail, row count) and `Rejected_Rows` (record number, reason, detail, row as JSON, up to 10,000 rows; all rows are kept in `sweep_ctl.load_rejects`). Oracle's `File_Execution_Details` carries `load_level`, `load_path` (`fast bulk` / `staged` / `staged, chunked`), `rows_read`, `rows_inserted`, `rows_updated`, `rows_unchanged`, `rows_rejected`, `duplicates_dropped`, `rows_in_skipped_batches` (batched loads with `--skip-batches` / `--stop-after-batches`: rows of the batches this run did not load) and `batch_modes` (batched loads: how many batches ran as `plain insert` or `probe + upsert`, and `skipped`); the VSAM `LoadSummary` carries `inserted`, `updated`, `unchanged`, `skipped recs`, `rejected by reason`, `duplicates dropped`.
 
 Every step ends its log with one compact summary block (a single log record, aligned, dotted leaders), for example:
 

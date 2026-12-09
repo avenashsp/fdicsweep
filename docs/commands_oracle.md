@@ -301,12 +301,16 @@ python3 sweep.py oracle load-obj --stage all --schemas BSS01001 --bg
 # Only build objects for tables that actually have loaded data
 python3 sweep.py oracle load-obj --stage all --only-loaded
 
+# One table only (table or schema.table, comma-separated); --exclude-tables leaves tables out
+python3 sweep.py oracle load-obj --stage pk --schemas bss01001 --tables brokeraccountdetail
+
 # Standalone module equivalent (run from the repository root):
 python3 -m oracle.oracle_07_load_objects --stage all --bg
 ```
 
 * **Inputs**: `oracle/outputs/post_load/<schema>_*.sql` (parsed by `oracle/oracle_07_parser.py`)
 * **Target DB**: Builds PK constraints, indexes, foreign keys, views, triggers
+* **No time limit**: every statement runs until it finishes (a primary key on a huge table can take hours). While one runs, a warning with the live state of the database sessions (wait event, blocking pid) is logged every `SWEEP_STALL_WARN_MIN` minutes (default 20), so a statement that waits on a lock or does nothing is visible. Objects that already exist are skipped, so a later run continues where an earlier one stopped.
 * **Report**: `oracle/reports/<db>_oracle_07_load_objects_report_<timestamp>.xlsx`
 * **Log**: `oracle/logs/<db>_oracle_07_load_objects_<timestamp>.log`
 

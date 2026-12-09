@@ -169,17 +169,134 @@ def find_oracle_dump(explicit=None):
     return files[0] if files else None
 
 
+# -----------------------------------------------------------------------------
+# The variables of sweep.env: ONE registry of every setting the code reads (the PostgreSQL / AWS ones are described in the
+# env file itself). `sweep.py check` lists them, tests/test_env_registry.py keeps this list, the code and sweep.env.sample in step.
+# (section, name, default shown, what it does)
+# -----------------------------------------------------------------------------
+ENV_REGISTRY = [
+    ("Workers & tools", "ORACLE_WORKERS", "4", "Parallel workers of the Oracle track (also the default of --workers)"),
+    ("Workers & tools", "VSAM_WORKERS", "4", "Parallel workers of the VSAM track"),
+    ("Workers & tools", "PSQL", "psql", "psql binary used for every database call"),
+    ("Workers & tools", "SWEEP_HEAD_THREADS", "16", "Threads that read S3 object metadata (HEAD) in Step 02"),
+    ("Workers & tools", "NO_COLOR", "", "Set to any value to turn the colours of the dashboard off"),
+    ("Timeouts, retries & stall watch", "SWEEP_PSQL_TIMEOUT", "7200", "Seconds a single psql call may run (0 = no limit); Oracle load-obj statements have no limit"),
+    ("Timeouts, retries & stall watch", "SWEEP_LOAD_TIMEOUT", "0", "Seconds one file load may run (0 = no limit); a timeout kills the load and its S3 / gzip processes"),
+    ("Timeouts, retries & stall watch", "SWEEP_CONNECT_RETRIES", "3", "Retries of a psql call that could not connect (the statement never ran)"),
+    ("Timeouts, retries & stall watch", "SWEEP_FILE_RETRIES", "2", "Automatic restarts of a file load that fails on a transient network / server error"),
+    ("Timeouts, retries & stall watch", "SWEEP_FILE_RETRY_WAIT", "30", "Seconds to wait before such a restart"),
+    ("Timeouts, retries & stall watch", "SWEEP_STALL_WARN_MIN", "20", "Minutes without progress before a warning with the live database sessions is logged, then every further N minutes (0 = off)"),
+    ("Oracle Step 06 - load behaviour", "SWEEP_MAX_REJECTS", "0", "Default of --max-rejects: fail a file at this many rejected rows (0 = never fail on rejects)"),
+    ("Oracle Step 06 - load behaviour", "SWEEP_TRIGGER_MODE", "auto", "Default of --trigger-mode: auto | replica | disable"),
+    ("Oracle Step 06 - load behaviour", "SWEEP_FAST_BULK", "0", "1 = default of --fast-bulk (direct COPY for bare tables)"),
+    ("Oracle Step 06 - load behaviour", "SWEEP_PLAIN_INSERT", "0", "1 = default of --plain-insert (batched loads insert first, only clashing rows are probed)"),
+    ("Oracle Step 06 - staging & batches", "SWEEP_STAGING", "auto", "Default of --staging: auto | cluster | temp"),
+    ("Oracle Step 06 - staging & batches", "SWEEP_STAGING_MIN_MB", "256", "Default of --staging-min-mb: auto staging uses the cluster for files of at least this many compressed MB"),
+    ("Oracle Step 06 - staging & batches", "SWEEP_CHUNK_ROWS", "1000000", "Default of --chunk-rows: rows per chunk of a big file (0 = never chunk)"),
+    ("Oracle Step 06 - staging & batches", "SWEEP_CHUNK_MIN_MB", "256", "Default of --chunk-min-mb: files of at least this many compressed MB are chunked"),
+    ("Oracle Step 06 - staging & batches", "SWEEP_DELTA_BATCH_ROWS", "5000000", "Rows per committed batch of a big keyed file (0 = one transaction per file)"),
+    ("Oracle Step 06 - staging & batches", "SWEEP_DELTA_WORK_MEM", "1GB", "work_mem of the batch transactions"),
+    ("Oracle Step 06 - staging & batches", "SWEEP_ALT_KEY_TEMP_LIMIT_GB", "100", "Cap in GB on temporary files while the key probes run (0 = no cap)"),
+    ("VSAM track", "VSAM_MODE", "quality", "Run mode of the VSAM steps: quality (keys, upserts) | data (raw: no keys, truncate + load)"),
+    ("VSAM track", "VSAM_TBL_COL", "headers", "Table column names: headers (S3 file headers) | copybook"),
+    ("VSAM track", "VSAM_DELIM", "auto", "Delimiter of the S3 files (auto = detect)"),
+    ("VSAM track", "VSAM_QUOTE", "auto", "Quote character of the S3 files (auto = detect)"),
+    ("VSAM track", "VSAM_ENCODING", "UTF8", "Client encoding of the VSAM load"),
+    ("VSAM track", "VSAM_COMMON_SCHEMA_CASE", "lower", "Case of the schema names: lower | upper"),
+    ("VSAM track", "VSAM_MAP_ACCEPT", "0.70", "Column match score at or above which a header is ACCEPTED"),
+    ("VSAM track", "VSAM_MAP_MIN", "0.35", "Column match score at or above which a header is mapped for REVIEW (below: UNMAPPED)"),
+    ("VSAM track", "VSAM_ANALYZE_MAX_ROWS", "0", "Rows of each file profiled by Step 03 (0 = all rows)"),
+    ("VSAM track", "SWEEP_VSAM_COUNT_ROWS", "1", "0 = Step 07 does not count the table rows before / after a load"),
+    ("VSAM track", "VSAM_S3_ASSUME_DEFAULTS", "0", "1 = assume the delimiter / header defaults for S3 files instead of reading them"),
+    ("VSAM track", "VSAM_FOLDERS", "", "Comma-separated S3 folders to scan (blank = discover them)"),
+    ("VSAM track", "VSAM_BASE", "", "Base folder of the VSAM data (blank = the repository folder)"),
+    ("VSAM track", "VSAM_COPYBOOK_DIR", "", "Folder of the copybooks (blank = vsam/inputs/copybooks)"),
+    ("VSAM track", "VSAM_MASTER_MAPPING", "", "Path of vsam_master_mapping.xlsx (blank = vsam/inputs/vsam_master_mapping.xlsx)"),
+    ("VSAM track", "VSAM_MASTER_OVERRIDES", "", "Path of vsam_master_overrides.xlsx (blank = vsam/inputs/vsam_master_overrides.xlsx)"),
+    ("Security", "SWEEP_ALLOW_NO_PASSWORD", "0", "1 = allow trust / peer authentication without a password"),
+]
+# names in the code that are not settings of the env file (set by SWEEP itself, aliases, removed, or the PG / AWS / bucket ones)
+ENV_INTERNAL = {"SWEEP_DAEMON", "SWEEP_JOB_NAME", "SWEEP_LOG_FILE", "SWEEP_TEST_ONLY_FILE", "SWEEP_TEST_VAR", "SWEEP_WORKERS",
+                "SWEEP_S3_BUCKET", "ORACLE_S3_BUCKET", "VSAM_S3_BUCKET", "VSAM_FORCE_PK", "VSAM_GEN_DDL_DIR", "VSAM_POST_LOAD_DIR",
+                "VSAM_PRE_LOAD_DIR"}
+
+
+def env_int(name, default):
+    """Integer setting from the environment (a clear error instead of a traceback when it is not a number)."""
+    raw = str(os.getenv(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be a whole number (got {raw!r})") from None
+
+
+def env_float(name, default):
+    raw = str(os.getenv(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be a number (got {raw!r})") from None
+
+
+def env_bool(name, default=False):
+    raw = str(os.getenv(name, "") or "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise SystemExit(f"{name} must be 1 or 0 (got {raw!r})")
+
+
+def env_choice(name, choices, default):
+    raw = str(os.getenv(name, "") or "").strip().lower()
+    if not raw:
+        return default
+    if raw not in choices:
+        raise SystemExit(f"{name} must be one of {', '.join(choices)} (got {raw!r})")
+    return raw
+
+
+def env_registry_values(filepath=None):
+    """[(section, name, value in force, where it comes from: 'default' | 'env file' | 'shell', description)] for ENV_REGISTRY."""
+    file_vals = {}
+    for p in [filepath] + [BASE_DIR / n for n in ENV_FILE_NAMES]:
+        if p and Path(p).exists():
+            with open(p, "r", encoding="utf-8") as f:
+                for raw in f:
+                    kv = parse_env_line(raw)
+                    if kv:
+                        file_vals[kv[0]] = kv[1]
+            break
+    out = []
+    for section, name, default, desc in ENV_REGISTRY:
+        if name in os.environ:
+            now = os.environ[name]
+            src = "env file" if file_vals.get(name) == now else "shell"
+        else:
+            now, src = default, "default"
+        out.append((section, name, now if now != "" else "(not set)", src, desc))
+    return out
+
+
 ENV_HIDDEN_PREFIXES = ("PG", "AWS_")                       # database and AWS settings are not listed by `sweep.py check`
 ENV_HIDDEN_NAMES = {"ORACLE_S3_BUCKET", "VSAM_S3_BUCKET", "S3_BUCKET"}
 ENV_SECRET_WORDS = ("PASSWORD", "SECRET", "TOKEN", "CREDENTIAL")
 
 
-def env_file_settings(filepath=None):
+def env_file_settings(filepath=None, skip_known=False):
     """
     (path of the env file in use or None, [(name, value in the file, value in force, '(shell)' when the shell overrides it)]),
     for every variable of the env file except the PostgreSQL (PG*) and AWS ones (AWS_*, the S3 buckets). Names that look like
-    a secret (PASSWORD / SECRET / TOKEN / CREDENTIAL) show **** instead of the value.
+    a secret (PASSWORD / SECRET / TOKEN / CREDENTIAL) show **** instead of the value. skip_known leaves out the variables
+    of ENV_REGISTRY (they are listed on their own).
     """
+    known = {r[1] for r in ENV_REGISTRY} if skip_known else set()
     for p in [filepath] + [BASE_DIR / n for n in ENV_FILE_NAMES]:
         if p and Path(p).exists():
             break
@@ -189,7 +306,7 @@ def env_file_settings(filepath=None):
     with open(p, "r", encoding="utf-8") as f:
         for raw in f:
             kv = parse_env_line(raw)
-            if not kv or kv[0].upper().startswith(ENV_HIDDEN_PREFIXES) or kv[0].upper() in ENV_HIDDEN_NAMES:
+            if not kv or kv[0].upper().startswith(ENV_HIDDEN_PREFIXES) or kv[0].upper() in ENV_HIDDEN_NAMES or kv[0] in known:
                 continue
             name, val = kv
             now = os.environ.get(name, val)

@@ -216,11 +216,19 @@ def cmd_check(args):
     print()
 
     # 3b. Exported variables of the env file (the database and AWS ones are not listed)
-    from sweep_common import env_file_settings
-    env_path, env_vars = env_file_settings()
-    print(fmt_line("Environment file", str(env_path) if env_path else "NOT FOUND (sweep.env)"))
-    for name, _file_val, now, flag in env_vars:
-        print(f"    {name}={now}" + (f"  {flag}" if flag else ""))
+    from sweep_common import env_file_settings, env_registry_values
+    env_path, env_extra = env_file_settings(skip_known=True)
+    print(fmt_line("Environment file", str(env_path) if env_path else "NOT FOUND (sweep.env; the built-in defaults are in force)"))
+    section = None
+    for sec, name, now, src, _desc in env_registry_values():
+        if sec != section:
+            print(f"\n  {sec}")
+            section = sec
+        print(fmt_line(name, f"{now}  ({src})"))
+    if env_extra:
+        print("\n  Other variables of the env file")
+        for name, _file_val, now, flag in env_extra:
+            print(fmt_line(name, f"{now}" + (f"  {flag}" if flag else "")))
     print()
 
     # 4. Folder Structure & Recursive Input File Checks
@@ -450,6 +458,8 @@ def handle_oracle(args):
         c = step("oracle", "oracle_07_load_objects", "--stage", getattr(args, "stage", "all"))
         if getattr(args, "schemas", None): c.extend(["--schemas", args.schemas])
         if getattr(args, "only_loaded", False): c.append("--only-loaded")
+        if getattr(args, "tables", None): c.extend(["--tables", args.tables])
+        if getattr(args, "exclude_tables", None): c.extend(["--exclude-tables", args.exclude_tables])
         run_or_bg("oracle_07_load_objects", c, getattr(args, "bg", False))
 
     elif cmd in ("validate", "verify"):
@@ -686,6 +696,8 @@ def main():
     o_obj.add_argument("--stage", choices=["all", "pk", "alter", "index", "fk", "validate", "views", "triggers"], default="all")
     o_obj.add_argument("--schemas", help="Comma-separated schemas")
     o_obj.add_argument("--only-loaded", action="store_true", help="Only load objects for tables with loaded data (default: all tables)")
+    o_obj.add_argument("--tables", help="Comma-separated tables to process (table or schema.table); default: every table")
+    o_obj.add_argument("--exclude-tables", help="Comma-separated tables to leave out (table or schema.table)")
     o_obj.add_argument("--bg", action="store_true", help="Run in background")
 
     o_val = o_sub.add_parser("validate", aliases=["verify"], help="Step 08: Reconciliation & Audit Tally")

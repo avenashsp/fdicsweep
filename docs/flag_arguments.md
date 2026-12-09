@@ -170,7 +170,11 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | `--stage STAGE` | choice | `all` | Specific stage: `all`, `pk`, `alter`, `index`, `fk`, `validate`, `views`, `triggers` | `--stage pk` |
 | `--schemas SCHEMAS`| string | all schemas | Comma-separated schemas to build objects for | `--schemas bss01001` |
 | `--only-loaded` | flag | false | Only build objects for tables that have loaded data | `--only-loaded` |
+| `--tables TABLES` | string | all tables | Comma-separated tables to build objects for: `table` or `schema.table`. Objects without a table (views) match by their own name | `--stage pk --schemas bss01001 --tables brokeraccountdetail` |
+| `--exclude-tables TABLES` | string | none | Comma-separated tables to leave out (`table` or `schema.table`) | `--exclude-tables brokeraccountdetail` |
 | `--bg` | flag | false | Run as detached background daemon *(CLI only)* | `python3 sweep.py oracle load-obj --bg` |
+
+Every object statement of `load-obj` runs **without a time limit** (a primary key or index on a multi-billion-row table can take hours). While one runs, a warning with what the database sessions are doing (wait event, blocker) is logged every `SWEEP_STALL_WARN_MIN` minutes.
 
 ---
 
@@ -381,7 +385,9 @@ Automated end-to-end execution across tracks.
 ## 5. Environment Variables (`sweep.env`)
 
 All parameters can be pre-configured via `sweep.env` located in the root repository folder (copy `sweep.env.sample`).
-**Variables already exported in your shell win over `sweep.env`**, so `VAR=value python3 sweep.py ...` always works.
+**Variables already exported in your shell win over `sweep.env`**, so `VAR=value python3 sweep.py ...` always works. Priority: a flag on the command line > the shell > `sweep.env` > the built-in default.
+
+`sweep.env` is the central control file: **every setting the code reads is in `sweep.env.sample` with its default and a one-line description** (grouped: workers & tools, timeouts / retries / stall watch, Oracle load behaviour, Oracle staging & batches, VSAM, security). `python3 sweep.py check` lists the value in force of every variable as `NAME ---- value  (default | env file | shell)`; the database (`PG*`) and AWS settings (`AWS_*`, the S3 buckets) are not listed there because `check` shows them in their own lines. A test keeps the code, the registry (`ENV_REGISTRY` in `sweep_common.py`) and the sample file in step: a new setting must be added to both. A wrong value (`SWEEP_TRIGGER_MODE=bogus`) stops with a clear message.
 `sweep.env` is git-ignored; never commit it.
 
 | Variable | Description | Example / Default |
@@ -393,17 +399,28 @@ All parameters can be pre-configured via `sweep.env` located in the root reposit
 | `PGPASSWORD` | Target database password. Optional if `~/.pgpass`, `PGPASSFILE` or `PGSERVICE` is configured | `secret_password` |
 | `PGSSLMODE` | PostgreSQL SSL connection mode | `prefer` (or `require`) |
 | `SWEEP_ALLOW_NO_PASSWORD` | Set to `1` for trust / peer authentication (no password, no `.pgpass`) | unset |
-| `SWEEP_PSQL_TIMEOUT` | Timeout in seconds for every `psql` call (queries, DDL files) | `7200` |
+| `SWEEP_PSQL_TIMEOUT` | Timeout in seconds for every `psql` call (queries, DDL files); `0` = no limit. Oracle `load-obj` statements have no limit | `7200` |
 | `SWEEP_LOAD_TIMEOUT` | Optional cap in seconds for one file load (`\copy` pipeline); `0` = no limit, a file takes as long as it needs. On expiry the load and its S3/gzip children are killed | `0` |
 | `SWEEP_HEAD_THREADS` | Parallel S3 `HEAD` requests used to compare LastModified / ETag / size of already-loaded files before a load | `16` |
 | `SWEEP_STAGING` | Default for `--staging`: `auto`, `cluster` or `temp` | `auto` |
 | `SWEEP_STAGING_MIN_MB` | Default for `--staging-min-mb` (compressed MB) | `256` |
 | `SWEEP_ALT_KEY_TEMP_LIMIT_GB` | Oracle Step 06: cap (GB) on temporary files while the FK / key / alternate-key probes run (`0` = no cap); a missing privilege is ignored - set `temp_file_limit` in the parameter group then | `100` |
-| `SWEEP_STALL_WARN_MIN` | Minutes without progress (no data fed, no step finished) of a file load before SWEEP logs a warning with the live state of its database sessions (wait event, ages, blocking pid, running statement); repeated every N minutes; `0` = off | `20` |
+| `SWEEP_STALL_WARN_MIN` | Minutes without progress (no data fed, no step finished) of a file load - or a running `load-obj` statement - before SWEEP logs a warning with the live state of its database sessions (wait event, ages, blocking pid, running statement); repeated every N minutes; `0` = off | `20` |
 | `SWEEP_FILE_RETRIES` | Extra attempts of a **file load** that fails on a transient network / server error (S3 stream reset, lost or terminated connection, gzip cut short). The file is one transaction, so it is reloaded from the start; `0` = never retry. Data errors (rejects over the limit, count mismatch, constraint errors) and timeouts are never retried | `2` |
 | `SWEEP_VSAM_COUNT_ROWS` | VSAM Step 07 counts the rows of each table before its load (exact `count(*)`) for the before / removed / after numbers; `0` skips it (numbers show `n/a`) | `1` |
 | `SWEEP_DELTA_BATCH_ROWS` | Oracle Step 06 **delta mode**: a big file (chunked path) with a primary / unique key is loaded in committed batches of about this many rows (all versions of a key in one batch, last line wins); `0` = off, one transaction per file as before. A failed batch leaves the earlier batches committed; the file is then not marked as loaded | `5000000` |
 | `SWEEP_DELTA_WORK_MEM` | `work_mem` of one delta batch and of the prepare steps (e.g. `1GB`, `512MB`) | `1GB` |
+| `SWEEP_MAX_REJECTS` | Oracle Step 06: default of `--max-rejects` (fail a file at this many rejected rows; `0` = never fail on rejects) | `0` |
+| `SWEEP_TRIGGER_MODE` | Oracle Step 06: default of `--trigger-mode` (`auto`, `replica`, `disable`) | `auto` |
+| `SWEEP_FAST_BULK` | Oracle Step 06: `1` = default of `--fast-bulk` on (there is no flag to turn it off for one run: set the variable to `0`) | `0` |
+| `SWEEP_PLAIN_INSERT` | Oracle Step 06: `1` = default of `--plain-insert` on | `0` |
+| `SWEEP_CHUNK_ROWS` | Oracle Step 06: default of `--chunk-rows` (rows per chunk of a big file; `0` = never chunk) | `1000000` |
+| `SWEEP_CHUNK_MIN_MB` | Oracle Step 06: default of `--chunk-min-mb` (compressed MB from which a file is chunked) | `256` |
+| `VSAM_MODE` | Run mode of the VSAM steps: `quality` (keys, upserts) or `data` (raw: no keys, truncate + load) | `quality` |
+| `VSAM_ANALYZE_MAX_ROWS` | Rows of each file profiled by VSAM Step 03; `0` = all rows | `0` |
+| `VSAM_S3_ASSUME_DEFAULTS` | `1` = assume the delimiter / header defaults for S3 files instead of reading them | `0` |
+| `PSQL` | psql binary used for every database call | `psql` |
+| `NO_COLOR` | Set to any value to turn the dashboard colours off | unset |
 | `SWEEP_FILE_RETRY_WAIT` | Seconds before a file retry (multiplied by the attempt number: 30 s, then 60 s) | `30` |
 | `SWEEP_CONNECT_RETRIES` | Retries (exponential backoff) for connection-establishment failures only; statements that actually ran are never retried | `3` |
 | `AWS_DEFAULT_REGION` | AWS Region for S3 buckets | `us-east-2` |

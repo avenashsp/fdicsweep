@@ -26,6 +26,7 @@ from typing import NamedTuple
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from sweep_common import (
+    env_bool, env_choice, env_float, env_int,
     log_summary,
     ORACLE_OUTPUTS_DIR,
     ORACLE_REPORTS_DIR,
@@ -70,9 +71,13 @@ from sweep_platform import atomic_write_json
 logger = get_logger("oracle_06_load_data", "oracle_06_load_data")
 LOCK = threading.Lock()
 MAX_REJECT_ROWS_IN_REPORT = 10000   # rows shown in the Rejected_Rows sheet; all are in sweep_ctl.load_rejects
-DEFAULT_CHUNK_ROWS = 1_000_000    # staged loads of big files run in chunks of this many rows (0 = never chunk)
-DEFAULT_CHUNK_MIN_MB = 256         # files at least this big (compressed size) are loaded in chunks
-DEFAULT_MAX_REJECTS = 0       # 0 = valid rows always load; the file fails only on technical errors (--max-rejects N to fail at N rejects)
+# defaults of the flags below; sweep.env (SWEEP_CHUNK_ROWS ...) changes them, a flag on the command line wins
+DEFAULT_CHUNK_ROWS = env_int("SWEEP_CHUNK_ROWS", 1_000_000)      # staged loads of big files run in chunks of this many rows (0 = never chunk)
+DEFAULT_CHUNK_MIN_MB = env_float("SWEEP_CHUNK_MIN_MB", 256)      # files at least this big (compressed size) are loaded in chunks
+DEFAULT_MAX_REJECTS = env_int("SWEEP_MAX_REJECTS", 0)            # 0 = valid rows always load; the file fails only on technical errors (--max-rejects N to fail at N rejects)
+DEFAULT_TRIGGER_MODE = env_choice("SWEEP_TRIGGER_MODE", ("auto", "replica", "disable"), "auto")
+DEFAULT_FAST_BULK = env_bool("SWEEP_FAST_BULK", False)
+DEFAULT_PLAIN_INSERT = env_bool("SWEEP_PLAIN_INSERT", False)
 COL_CACHE = {}
 PK_CACHE = {}
 
@@ -741,7 +746,7 @@ if __name__ == "__main__":
     parser.add_argument("--min-size-mb", type=float, help="Filter files with size >= min_size_mb")
     parser.add_argument("--dry-run", action="store_true", help="Dry run: show what would be loaded without database writes")
     parser.add_argument("--reload", action="store_true", help="Force reloading/upserting files even if previously loaded")
-    parser.add_argument("--plain-insert", action="store_true",
+    parser.add_argument("--plain-insert", action="store_true", default=DEFAULT_PLAIN_INSERT,
                         help="Batched (delta) loads of big keyed files: every batch first inserts its rows sorted by partition key + primary key "
                              "with ON CONFLICT DO NOTHING (no probe); only the rows that clash are then probed and upserted. "
                              "Use with --tables for the big table(s)")
@@ -753,7 +758,7 @@ if __name__ == "__main__":
                              "this loads a range of batches. Use with --filename; applies to every batched file of the run")
     parser.add_argument("--max-rejects", type=int, default=DEFAULT_MAX_REJECTS,
                         help=f"Fail (and roll back) a file when this many rows are rejected (default {DEFAULT_MAX_REJECTS} = never; only technical errors fail a file)")
-    parser.add_argument("--fast-bulk", action="store_true",
+    parser.add_argument("--fast-bulk", action="store_true", default=DEFAULT_FAST_BULK,
                         help="Direct COPY (no staging) for BARE tables - no keys, foreign keys, CHECK, indexes or triggers; the table may already hold "
                              "rows (part files). One bad row fails the file. Other tables use the staged load")
     parser.add_argument("--chunk-rows", type=int, default=DEFAULT_CHUNK_ROWS,
@@ -769,7 +774,7 @@ if __name__ == "__main__":
     parser.add_argument("--staging-min-mb", type=float, default=None,
                         help=f"auto staging: files at least this big (compressed MB) use cluster staging (default {DEFAULT_STAGING_MIN_MB}; "
                              f"env SWEEP_STAGING_MIN_MB)")
-    parser.add_argument("--trigger-mode", choices=["auto", "replica", "disable"], default="auto",
+    parser.add_argument("--trigger-mode", choices=["auto", "replica", "disable"], default=DEFAULT_TRIGGER_MODE,
                         help="How triggers are switched off during a load: session_replication_role=replica (no table lock), "
                              "or ALTER TABLE DISABLE TRIGGER (needs table ownership, locks the table). auto = replica if allowed")
     args = parser.parse_args()
