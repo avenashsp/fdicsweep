@@ -9,18 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [5.94] - 2026-12-07
-
-### Added / Changed
-- **`sweep.py check` lists the env file's variables.** A new block shows every variable of `sweep.env` (or `sweep_env.sh`, `qa.env`, `.env`) with the value in force; `(shell)` marks a value your shell overrides. The database (`PG*`) and AWS settings (`AWS_*`, `ORACLE_S3_BUCKET`, `VSAM_S3_BUCKET`) are left out; a name containing `PASSWORD`, `SECRET`, `TOKEN` or `CREDENTIAL` shows `****`.
-- **One `sweep_meta.sql`, in the root folder.** The two identical copies in `oracle/inputs/` and `vsam/inputs/` are replaced by `sweep_meta.sql` next to `sweep.py`; both tracks' Step 05 and `check` use it. The old "skip sweep_meta.sql" name filter of Steps 01 / 04 is gone.
-- **VSAM keys come from the `pkey` column of `copybook_mapping`** (`vsam_master_mapping.xlsx`): the key fields of the copybook, separated by comma, semicolon or `+`. A blank `pkey` means no copybook or no key in it: the table is keyless. The `korg_overrides` sheet still wins when it has a key. Removed: the copybook KEY/KEM group as a key source, the `KORG_SHEET` key fallback, and the unique-column candidate discovery of Steps 02 / 03 (`candidate key (not applied)`, `KEY_CANDIDATE_NOT_APPLIED`, `candidate_key_columns`, the `--rows` flag of `vsam inventory`). If the sheet has no `pkey` column, a warning is logged and no table gets a copybook key. `vsam_master_mapping.xlsx` in the repo now has an empty `pkey` column.
-- **Oracle DDL parser (Step 01):**
-  - a column type that is quoted and schema-qualified (`"SYS"."XMLTYPE"`, `SYS.XMLTYPE`) is read (the column used to be dropped, or typed `SYS`);
-  - inline `PRIMARY KEY`, `UNIQUE` and `REFERENCES` on a column become constraints (a primary key column is `NOT NULL`, `is_pk = Y`);
-  - inline `NOT NULL` (also `CONSTRAINT name NOT NULL`) becomes a `NOT_NULL` entry, applied as `SET NOT NULL` by `load-obj --stage alter` after the load (not for identity or primary key columns);
-  - a column definition the parser cannot read is now logged as a warning instead of being dropped silently.
-- Tests: `tests/test_ddl_parser_inline.py`, `tests/test_check_env.py`; the VSAM tests set `pkey` in the copy of the workbook.
+## [5.95] - 2026-12-09
 
 ### Added - sweep.env as the central control file; `load-obj --tables`
 - **Every setting the code reads is in `sweep.env.sample`** with its default and a description, grouped (workers & tools, timeouts / retries / stall watch, Oracle load behaviour, Oracle staging & batches, VSAM, security). New in the file: `SWEEP_LOAD_TIMEOUT`, `SWEEP_PSQL_TIMEOUT`, `SWEEP_CONNECT_RETRIES`, `SWEEP_FILE_RETRIES`, `SWEEP_FILE_RETRY_WAIT`, `SWEEP_STALL_WARN_MIN`, `SWEEP_HEAD_THREADS`, `SWEEP_DELTA_BATCH_ROWS`, `SWEEP_DELTA_WORK_MEM`, `SWEEP_VSAM_COUNT_ROWS`, `VSAM_MODE`, `VSAM_MAP_ACCEPT`, `VSAM_MAP_MIN`, `VSAM_ANALYZE_MAX_ROWS`, `VSAM_S3_ASSUME_DEFAULTS`, `VSAM_FOLDERS`, `VSAM_BASE`, `VSAM_COPYBOOK_DIR`, `VSAM_MASTER_MAPPING`, `VSAM_MASTER_OVERRIDES`, `NO_COLOR`. Removed (not read by the code): `VSAM_CHUNK_ROWS`, `VSAM_ENABLE_FINTEC`.
@@ -37,6 +26,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixes (Step 01)
 - **`oracle extract` crashed with `dict contains fields not in fieldnames: 'check_condition'`** when the dump had a `CREATE TABLE` with inline keys before the first `ALTER TABLE ... ADD CONSTRAINT`: the CSV writers took their columns from the first row. They now use the fixed header of each file (missing values blank), and the inline-constraint rows carry `check_condition`.
 - **A leftover `sweep_meta.sql` in `oracle/inputs/` was read as the Oracle dump.** Steps 01, 04 and 08 now use one finder (`find_oracle_dump`): `--file`, else `oracle_master_ddl.sql`, else the first `*.sql` / `*.ddl` / `*.txt` in `oracle/inputs/`.
+
+## [5.94] - 2026-12-07
+
+### Added / Changed
+- **`sweep.py check` lists the env file's variables.** A new block shows every variable of `sweep.env` (or `sweep_env.sh`, `qa.env`, `.env`) with the value in force; `(shell)` marks a value your shell overrides. The database (`PG*`) and AWS settings (`AWS_*`, `ORACLE_S3_BUCKET`, `VSAM_S3_BUCKET`) are left out; a name containing `PASSWORD`, `SECRET`, `TOKEN` or `CREDENTIAL` shows `****`.
+- **One `sweep_meta.sql`, in the root folder.** The two identical copies in `oracle/inputs/` and `vsam/inputs/` are replaced by `sweep_meta.sql` next to `sweep.py`; both tracks' Step 05 and `check` use it. The old "skip sweep_meta.sql" name filter of Steps 01 / 04 is gone.
+- **VSAM keys come from the `pkey` column of `copybook_mapping`** (`vsam_master_mapping.xlsx`): the key fields of the copybook, separated by comma, semicolon or `+`. A blank `pkey` means no copybook or no key in it: the table is keyless. The `korg_overrides` sheet still wins when it has a key. Removed: the copybook KEY/KEM group as a key source, the `KORG_SHEET` key fallback, and the unique-column candidate discovery of Steps 02 / 03 (`candidate key (not applied)`, `KEY_CANDIDATE_NOT_APPLIED`, `candidate_key_columns`, the `--rows` flag of `vsam inventory`). If the sheet has no `pkey` column, a warning is logged and no table gets a copybook key. `vsam_master_mapping.xlsx` in the repo now has an empty `pkey` column.
+- **Oracle DDL parser (Step 01):**
+  - a column type that is quoted and schema-qualified (`"SYS"."XMLTYPE"`, `SYS.XMLTYPE`) is read (the column used to be dropped, or typed `SYS`);
+  - inline `PRIMARY KEY`, `UNIQUE` and `REFERENCES` on a column become constraints (a primary key column is `NOT NULL`, `is_pk = Y`);
+  - inline `NOT NULL` (also `CONSTRAINT name NOT NULL`) becomes a `NOT_NULL` entry, applied as `SET NOT NULL` by `load-obj --stage alter` after the load (not for identity or primary key columns);
+  - a column definition the parser cannot read is now logged as a warning instead of being dropped silently.
+- Tests: `tests/test_ddl_parser_inline.py`, `tests/test_check_env.py`; the VSAM tests set `pkey` in the copy of the workbook.
 
 ### Inputs are not in the repository
 - `oracle/inputs/` and `vsam/inputs/` are no longer part of the repository (both are in `.gitignore`); add your own files after cloning: `oracle/inputs/oracle_master_ddl.sql`, `vsam/inputs/vsam_master_mapping.xlsx`, `vsam/inputs/vsam_master_overrides.xlsx`, `vsam/inputs/copybooks/`.
