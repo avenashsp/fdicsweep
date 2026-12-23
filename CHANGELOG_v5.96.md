@@ -9,13 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [5.95] - 2026-12-09
+## [5.96] - 2026-12-23
 
 ### Added - `--rejects-only`: load the rows of `sweep_ctl.load_rejects` again (Oracle Step 06)
 - `python3 sweep.py oracle load-data --rejects-only [--tables ...] [--exclude-tables ...] [--file ... | --filename ...] [--reject-reasons FK_MISSING,CHECK] [--overwrite-existing] [--dry-run]` rebuilds the rejected rows from their stored `row_data` and sends them through the same staged checks as a file load - **no S3 file is read**. Tables are processed parents first, in chunks of `--chunk-rows`, one transaction per chunk.
 - **Rows that load are deleted from `load_rejects`** in the same transaction; rows that fail again stay with the new reason and detail (a row rejected for several reasons keeps only its newest entry). A row whose **key already exists** in the table is skipped and stays (insert-only by default: it may be older than a later load); `--overwrite-existing` upserts it. Several rejects of one key: the newest wins, older ones are dropped. `DUP_IN_FILE` rows and rows of rolled-back files are never reloaded. `--dry-run` lists the rows per table and reason.
 - Summary and report (`oracle_06_reload_rejects_report_<ts>.xlsx`: `Reload_Summary`, `Still_In_load_rejects`): read, inserted, updated, unchanged, skipped, rejected again, superseded, removed from `load_rejects`; `read = inserted + updated + unchanged + rejected + duplicates + skipped` is checked before the commit. No change to `load_rejects`.
 - New: `oracle/oracle_06_reject_reload.py`, `staged_chunk(..., insert_only=)`; tests `tests/test_reject_reload.py`.
+
+## [5.95] - 2026-12-09
 
 ### Added - sweep.env as the central control file; `load-obj --tables`
 - **Every setting the code reads is in `sweep.env.sample`** with its default and a description, grouped (workers & tools, timeouts / retries / stall watch, Oracle load behaviour, Oracle staging & batches, VSAM, security). New in the file: `SWEEP_LOAD_TIMEOUT`, `SWEEP_PSQL_TIMEOUT`, `SWEEP_CONNECT_RETRIES`, `SWEEP_FILE_RETRIES`, `SWEEP_FILE_RETRY_WAIT`, `SWEEP_STALL_WARN_MIN`, `SWEEP_HEAD_THREADS`, `SWEEP_DELTA_BATCH_ROWS`, `SWEEP_DELTA_WORK_MEM`, `SWEEP_VSAM_COUNT_ROWS`, `VSAM_MODE`, `VSAM_MAP_ACCEPT`, `VSAM_MAP_MIN`, `VSAM_ANALYZE_MAX_ROWS`, `VSAM_S3_ASSUME_DEFAULTS`, `VSAM_FOLDERS`, `VSAM_BASE`, `VSAM_COPYBOOK_DIR`, `VSAM_MASTER_MAPPING`, `VSAM_MASTER_OVERRIDES`, `NO_COLOR`. Removed (not read by the code): `VSAM_CHUNK_ROWS`, `VSAM_ENABLE_FINTEC`.
