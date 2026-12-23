@@ -16,6 +16,7 @@ python3 sweep.py check
 # Check against a custom VSAM S3 bucket URI
 python3 sweep.py check --s3 s3://your-migration-bucket/vsam-migration-qa/
 ```
+`check` also lists **every variable of `sweep.env`** (the central control file, see `sweep.env.sample`) as `NAME ---- value  (default | env file | shell)`, grouped (the VSAM ones are under "VSAM track"); the `PG*` / `AWS_*` settings and the S3 buckets are shown in their own lines. It checks that `sweep_meta.sql` (one file in the root folder for both tracks) exists, and lists the files it finds in `vsam/inputs/` (`vsam_master_mapping.xlsx` - with the `pkey` column in its `copybook_mapping` sheet -, `vsam_master_overrides.xlsx`, `copybooks/`). `vsam/inputs/` is not part of the repository (git-ignored): add your own files after cloning.
 
 ### Live Process Status (`status`)
 Inspects active background daemons, start timestamps, PIDs, elapsed execution times, and exit statuses:
@@ -82,7 +83,7 @@ python3 sweep.py vsam run-all --workers 4 --bg
 
 ## 2. VSAM Step-by-Step Command Reference (Steps 01 - 08)
 
-### Primary keys (v5.96): Step 06 `apply-obj` is optional
+### Primary keys (since 5.90): Step 06 `apply-obj` is optional
 Steps 03-05 create keyless tables. **Step 06 `apply-obj`** creates the primary keys, only for the tables you choose; Step 07 then loads according to what each table has:
 
 | Table | Step 07 behaviour |

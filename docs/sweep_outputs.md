@@ -61,7 +61,7 @@ SWEEP UNIFIED PRE-FLIGHT ENVIRONMENT & CONNECTIVITY CHECK (v5.96)
 ===========================================================================
 ```
 
-`check` exits with status **1** when `psql` is missing, no database credentials are configured, or the connection test fails, and `0` otherwise. A failed connection is reported as, for example:
+`check` exits with status **1** when `psql` is missing, no database credentials are configured, the connection test fails, or `sweep_meta.sql` is missing from the root folder, and `0` otherwise. The environment block lists each variable as `NAME ---- value  (default | env file | shell)`: `default` = the built-in default is in force, `env file` = the value of `sweep.env`, `shell` = an exported shell variable overrides the file. A failed connection is reported as, for example:
 
 ```text
 [+] Connection ------------------ FAILED (psql execution failed (code 2): psql: error: connection to server at "10.0.0.5", port 5432 failed: Connection refused)
@@ -265,9 +265,10 @@ CREATE TABLE sweep_ctl.load_log (
 * **Oracle track:** the `SUCCESS` row is inserted in the *same transaction* as the data, so a row exists if and only if the data was committed.
 * **VSAM track:** the `SUCCESS` rows (one per destination schema) are written in the *same transaction* as the data as well. `FAILED` rows carry the error in `message`.
 * `sweep_ctl.load_rejects` holds the rejected rows of both tracks: `uri`, `target_schema`, `target_table`, `row_no`, `reason`, `detail`, `row_data` (jsonb), `file_status` (`LOADED`, or `FILE_FAILED` for the sample kept from a rolled-back file), `rejected_at`.
+* **Reloading rejects (Oracle):** `oracle load-data --rejects-only` loads those rows again from `row_data` (no S3 file is read). A row that loads is **deleted** from `load_rejects` in the same transaction; a row that fails again stays with the new `reason` / `detail` and `rejected_at`; a row whose key already exists is skipped and stays. `DUP_IN_FILE` rows and `file_status = 'FILE_FAILED'` rows are never reloaded. Its end-of-step summary lists tables, rejected rows read, inserted, updated, unchanged, skipped (key already in the table), rejected again, superseded, removed from `load_rejects`; the report `oracle/reports/<db>_oracle_06_reload_rejects_report_<timestamp>.xlsx` has the sheets `Reload_Summary` (per table: the counters, seconds, status, error) and `Still_In_load_rejects` (what is left, by table, reason and detail).
 * Run-level history lives in `sweep_ctl.load_audit`.
 
-## VSAM Step 07 numbers (v5.96)
+## VSAM Step 07 numbers
 The end-of-step SUMMARY of `vsam_07_load_data` shows: files (loaded / failed / skipped), rows (inserted / updated / skipped with `unchanged` and `duplicate keys` / rejected with `blank/NULL key rows`), `rows reconcile` (`read = inserted + updated + unchanged + duplicates + rejected`, `OK` or `MISMATCH`), tables upserted vs. truncated + reloaded, `rows removed by truncate`, `files failed on the primary key`. The `LoadSummary` sheet adds per table: `PK source`, `load strategy`, `table rows before`, `rows removed by truncate`, `table rows after`, `blank/NULL key rows rejected`, `duplicate key rows rejected (older copies)`, `PK failure`. `SWEEP_VSAM_COUNT_ROWS=0` turns off the exact row count before a load (`n/a`).
 
 ## Step 06 reject reporting and end-of-step summary (v5.8.8)
@@ -293,5 +294,5 @@ Every step ends its log with one compact summary block (a single log record, ali
   ==============================================================
 ```
 
-## VSAM Step 06 apply-obj summary (v5.96)
+## VSAM Step 06 apply-obj summary
 `vsam_06_apply_obj` ends with: tables with a planned key; selected / excluded (`--exclude`) / not selected (`--tables`, `--schema`); keys created; keys already in place; (dry run: keys that would be created); keys failed (table stays keyless) with the reasons (duplicates / NULLs in the data, key column not in the table, different key already in place, table missing); tables left keyless by choice. Report sheet `PrimaryKeys` (schema, table, key, status, detail). The failure detail of a table with bad data reads e.g. `2 row(s) with a NULL key column; 3 duplicated key value(s) in 7 row(s)`.
