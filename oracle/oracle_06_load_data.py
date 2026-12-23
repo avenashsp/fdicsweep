@@ -756,6 +756,15 @@ if __name__ == "__main__":
     parser.add_argument("--stop-after-batches", type=int, default=0, metavar="N",
                         help="Batched (delta) loads: stop after batch N; the later batches are not loaded (counted as skipped). With --skip-batches "
                              "this loads a range of batches. Use with --filename; applies to every batched file of the run")
+    parser.add_argument("--rejects-only", action="store_true",
+                        help="Load again only the rows of sweep_ctl.load_rejects (no S3 file is read): they go through the same checks as a file "
+                             "load; rows that load are removed from load_rejects, rows that fail again stay with the new reason. Rows whose key "
+                             "is already in the table are skipped. Filters: --tables, --exclude-tables, --file, --filename, --reject-reasons")
+    parser.add_argument("--reject-reasons", metavar="R1,R2",
+                        help="With --rejects-only: only these reasons (BAD_VALUE, NOT_NULL, CHECK, FK_MISSING, ALT_KEY_CONFLICT); default all")
+    parser.add_argument("--overwrite-existing", action="store_true",
+                        help="With --rejects-only: upsert a row whose key is already in the table instead of skipping it (a rejected row may be older "
+                             "than what a later file loaded)")
     parser.add_argument("--max-rejects", type=int, default=DEFAULT_MAX_REJECTS,
                         help=f"Fail (and roll back) a file when this many rows are rejected (default {DEFAULT_MAX_REJECTS} = never; only technical errors fail a file)")
     parser.add_argument("--fast-bulk", action="store_true", default=DEFAULT_FAST_BULK,
@@ -785,6 +794,14 @@ if __name__ == "__main__":
 
     tables = {t.strip().upper() for t in args.tables.split(",")} if args.tables else None
     exclude_tbls = {t.strip().upper() for t in args.exclude_tables.split(",")} if args.exclude_tables else None
+    if args.rejects_only:
+        from oracle.oracle_06_reject_reload import run_reject_reload
+        sys.exit(0 if run_reject_reload(
+            tables=tables, exclude_tables=exclude_tbls, file_uri=args.file, filename=args.filename,
+            reasons=args.reject_reasons.split(",") if args.reject_reasons else None, overwrite_existing=args.overwrite_existing,
+            dry_run=args.dry_run, trigger_mode=args.trigger_mode, chunk_rows=args.chunk_rows or 1_000_000) else 1)
+    if args.reject_reasons or args.overwrite_existing:
+        parser.error("--reject-reasons and --overwrite-existing only work with --rejects-only")
     ok = run_stream_load(
         workers=args.workers,
         tables_filter=tables,

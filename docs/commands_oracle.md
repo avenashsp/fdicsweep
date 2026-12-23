@@ -390,3 +390,22 @@ python3 sweep.py oracle load-data --staging temp            # staging on the loc
 python3 sweep.py oracle load-data --chunk-min-mb 100        # chunk files of 100 MB (compressed) and up (default 256)
 python3 sweep.py oracle load-data --trigger-mode disable    # when session_replication_role is not permitted
 ```
+
+#### Loading the rejected rows again (`--rejects-only`)
+
+`sweep_ctl.load_rejects` keeps every rejected row with its whole row (`row_data`). After the cause is fixed (the parent rows are loaded, a CHECK is relaxed, an alternate-key clash is resolved) they can be loaded again **without reading the S3 files**:
+
+```bash
+python3 sweep.py oracle load-data --rejects-only --dry-run                                  # what would be reloaded, per table and reason
+python3 sweep.py oracle load-data --rejects-only --tables bss01001.child_table              # one table
+python3 sweep.py oracle load-data --rejects-only --reject-reasons FK_MISSING                # only rows rejected for a missing parent
+python3 sweep.py oracle load-data --rejects-only --filename BSS01001.CHILD_part1.csv.gz     # only the rows of one file
+python3 sweep.py oracle load-data --rejects-only --overwrite-existing                       # upsert rows whose key is already in the table
+```
+
+* **Same checks as a file load** (type, NOT NULL, CHECK, foreign keys, duplicates, alternate keys), one transaction per chunk of `--chunk-rows` rows, tables parents first.
+* **Rows that load are removed from `load_rejects`** (in the same transaction). Rows that fail again stay, with the new reason and detail. If one row was rejected for several reasons only the newest entry stays.
+* **Existing keys are skipped by default:** a rejected row may be older than what a later file loaded for the same key, so a row whose key is already in the table is left alone (and stays in `load_rejects`); `--overwrite-existing` upserts it instead.
+* **Several rejects of the same key:** the newest wins; the older ones are dropped as superseded.
+* **Never reloaded:** `DUP_IN_FILE` rows (superseded older versions; only a sample is kept) and rows of files that were rolled back (`file_status = FILE_FAILED`, a sample only).
+* A row with a column that the table no longer has loads without that column (a warning names it). The summary shows: rejected rows read, inserted, updated, unchanged, skipped (key exists), rejected again, superseded, removed from `load_rejects`; the report is `oracle/reports/<db>_oracle_06_reload_rejects_report_<ts>.xlsx` (`Reload_Summary`, `Still_In_load_rejects`). A failed chunk changes nothing.

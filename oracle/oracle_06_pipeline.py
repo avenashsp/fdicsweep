@@ -233,13 +233,15 @@ def staged_validate(schema, table, header_cols, meta, plan, ci=1, names=None, di
     return "".join(s)
 
 
-def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, names=None, diag=False):
+def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, names=None, diag=False, insert_only=False):
     """
     Everything that happens to the rows currently in _raw (the whole file, or one chunk of it): validation, typed
     staging, key / FK / alternate-key handling, upsert. Counters are written with the chunk number as suffix
     (`raw|3`, `inserted|3`, ...) and summed at the end; the raw / staged tables are emptied / dropped between chunks (memory and
     sort work stay chunk-sized; the DISK space of dropped or truncated tables is only returned at COMMIT).
     `diag` (chunked loads) adds progress NOTICEs: the time of every step and the plan of the alternate-key probe.
+    `insert_only` (reload of rejected rows): staged rows whose key already exists in the table are NOT applied; they go to the
+    temp table `_skipped` (counter `skipped`) that the caller creates.
     """
     N = names or StageNames("temp")
     stg = N.stg
@@ -281,6 +283,15 @@ def staged_chunk(schema, table, header_cols, meta, plan, max_rejects, ci=1, name
             mark(f"alternate key probe {key['name']}")
         add(probe_guard_end())
         add(f"DELETE FROM {stg} s WHERE EXISTS (SELECT 1 FROM _rej r WHERE r.row_no = s._row_no);\n")
+
+    # 6b. insert-only: a row whose key is already in the table is left alone
+    if insert_only and plan["arbiter"]:
+        kj = " AND ".join(f"t.{q(c)} = s.{q(c)}" for c in plan["arbiter"]["cols"])
+        add(probe_guard_begin())
+        add(f"INSERT INTO _skipped SELECT s._row_no FROM {stg} s WHERE EXISTS (SELECT 1 FROM {tgt} t WHERE {kj});\n")
+        add(probe_guard_end())
+        add(f"INSERT INTO _c SELECT 'skipped{sfx}', count(*) FROM _skipped;\n"
+            f"DELETE FROM {stg} s USING _skipped k WHERE s._row_no = k._row_no;\n")
 
     # 7. report what was found (echoed to the client even if the file then fails), then the reject limit
     add(f"INSERT INTO _c SELECT 'rejected{sfx}', count(DISTINCT row_no) FROM _rej WHERE reason <> 'DUP_IN_FILE' "
