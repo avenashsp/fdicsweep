@@ -384,6 +384,33 @@ python3 -m vsam.vsam_07_load_data --workers 4
 
 ---
 
+### Truncate a table and load a new snapshot (`reload-table`)
+
+```bash
+# Preview: tables, control entries, files to load, anything that blocks it (no table is changed)
+python3 sweep.py vsam reload-table --tables stg_achfile_v
+
+# Truncate, delete the sweep_ctl entries, load the newest snapshot
+python3 sweep.py vsam reload-table --tables stg_achfile_v --yes
+
+# Only clear, load later
+python3 sweep.py vsam reload-table --tables stg_achfile_v --yes --no-load
+```
+
+1. **Refresh** the Step 02 file list for all tables (the load reads that list, not S3, so a new file name is unknown without it).
+2. **Check** that every table has a file and that the file can be read. If not, it stops and nothing is changed.
+3. **Clear** in one transaction: `TRUNCATE`, delete the table's `load_log` and `load_rejects` rows, write one `CLEARED` row to `sweep_ctl.load_audit`.
+4. **Load** with the normal load step.
+
+* **Not reversible:** once the tables are cleared, a failed load leaves them empty or partly loaded. The log then shows the command that loads them again.
+* **Foreign keys:** PostgreSQL refuses to truncate a table that another table references, even an empty one. The command stops and names the child tables; name parent and children together in `--tables` to clear them all.
+* **Running loads:** it refuses to clear while other SWEEP work runs in the database.
+* **All schemas together:** one file feeds many schemas, and Step 07 skips a file while any schema still has a `load_log` row for it. The table is therefore cleared in every schema.
+* **When you need it:** a table without a primary key is truncated and loaded again by every Step 07 run anyway. This command is for tables **with** a key, where a normal load keeps rows that are missing from the new snapshot.
+* Step 07 loads only the newest version of each file.
+
+---
+
 ### Step 08: End-to-End Validation & Parity Audit (`validate` / `verify`)
 Performs thorough reconciliation and audit:
 - Reconciles S3 files against `sweep_ctl.load_log`.

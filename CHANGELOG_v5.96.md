@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [5.96] - 2026-12-23
 
+### Added - `reload-table`: truncate a table and load a new snapshot (both tracks)
+- `python3 sweep.py oracle|vsam reload-table --tables ... [--yes] [--no-load] [--skip-inventory] [--lock-timeout 30s] [--bg]`. Without `--yes` it only shows the tables, control entries and files, and what would block it.
+- Order: refresh the Step 02 file list (all tables), check that every table has a readable file, then in one transaction `TRUNCATE`, delete the `load_log` / `load_rejects` rows and write a `CLEARED` row to `sweep_ctl.load_audit`, then the normal load step (Oracle with `--plain-insert`).
+- It stops before changing anything when a file is missing, a foreign key of a table that is not named references the table, other SWEEP work is running, or the lock is not granted in time. There is no cascade.
+- A VSAM table is cleared in all schemas together, because one file feeds many schemas. The load steps are unchanged.
+- New: `sweep_reload.py`, `tests/test_reload_table.py`. `pyproject.toml` now also lists `sweep_loadpipe` and `sweep_s3meta`, which were missing.
+
 ### Added - `--rejects-only`: load the rows of `sweep_ctl.load_rejects` again (Oracle Step 06)
 - `python3 sweep.py oracle load-data --rejects-only [--tables ...] [--exclude-tables ...] [--file ... | --filename ...] [--reject-reasons FK_MISSING,CHECK] [--overwrite-existing] [--dry-run]` rebuilds the rejected rows from their stored `row_data` and sends them through the same staged checks as a file load - **no S3 file is read**. Tables are processed parents first, in chunks of `--chunk-rows`, one transaction per chunk.
 - **Rows that load are deleted from `load_rejects`** in the same transaction; rows that fail again stay with the new reason and detail (a row rejected for several reasons keeps only its newest entry). A row whose **key already exists** in the table is skipped and stays (insert-only by default: it may be older than a later load); `--overwrite-existing` upserts it. Several rejects of one key: the newest wins, older ones are dropped. `DUP_IN_FILE` rows and rows of rolled-back files are never reloaded. `--dry-run` lists the rows per table and reason.

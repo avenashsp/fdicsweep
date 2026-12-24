@@ -24,6 +24,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | **06** | `oracle.oracle_06_load_data`<br>`python3 sweep.py oracle load-data` | `'--workers WORKERS'`, `'--tables TABLES'`, `'--exclude-tables EXCLUDE_TABLES'`, `'--file FILE'`, `'--filename FILENAME'`, `'--gate-pass'`, `'--limit-files LIMIT_FILES'`, `'--max-size-mb MAX_SIZE_MB'`, `'--min-size-mb MIN_SIZE_MB'`, `'--dry-run'`, `'--reload'`, `'--max-rejects MAX_REJECTS'`, `'--fast-bulk'`, `'--chunk-rows CHUNK_ROWS'`, `'--chunk-min-mb CHUNK_MIN_MB'`, `'--staging {auto,cluster,temp}'`, `'--staging-min-mb STAGING_MIN_MB'`, `'--trigger-mode TRIGGER_MODE'`, `'--plain-insert'`, `'--skip-batches N'`, `'--stop-after-batches N'`, `'--rejects-only'`, `'--reject-reasons R1,R2'`, `'--overwrite-existing'`, `'--bg'`, `'-h, --help'` |
 | **07** | `oracle.oracle_07_load_objects`<br>`python3 sweep.py oracle load-obj` | `'--stage {all,pk,alter,index,fk,validate,views,triggers}'`, `'--schemas SCHEMAS'`, `'--only-loaded'`, `'--tables TABLES'`, `'--exclude-tables TABLES'`, `'--bg'`, `'-h, --help'` |
 | **08** | `oracle.oracle_08_validate`<br>`python3 sweep.py oracle validate` | `'--exact-counts'`, `'--tables TABLES'`, `'--schemas SCHEMAS'`, `'--file FILE'`, `'--bg'`, `'-h, --help'` |
+| **-** | `sweep_reload`<br>`python3 sweep.py oracle reload-table` | `'--tables TABLES'`, `'--yes'`, `'--no-load'`, `'--skip-inventory'`, `'--s3 S3'`, `'--workers WORKERS'`, `'--lock-timeout LOCK_TIMEOUT'`, `'--bg'`, `'-h, --help'` |
 | **All** | `python3 sweep.py oracle run-all` | `'--workers WORKERS'`, `'--bg'`, `'-h, --help'` |
 
 ---
@@ -40,6 +41,7 @@ Every step exits with **status 0 on success and non-zero on failure**, so shell 
 | **06** | `vsam.vsam_06_apply_obj`<br>`python3 sweep.py vsam apply-obj` | `'--tables TABLES'`, `'--exclude EXCLUDE'`, `'--schema SCHEMA'`, `'--dry-run'`, `'--bg'`, `'-h, --help'` |
 | **07** | `vsam.vsam_07_load_data`<br>`python3 sweep.py vsam load-data` | `'--workers WORKERS'`, `'--company COMPANY'`, `'--tables TABLES'`, `'--limit-files LIMIT_FILES'`, `'--force-truncate'`, `'--reload'`, `'--max-rejects MAX_REJECTS'`, `'--staging {auto,cluster,temp}'`, `'--staging-min-mb STAGING_MIN_MB'`, `'--dry-run'`, `'--bg'`, `'-h, --help'` |
 | **08** | `vsam.vsam_08_validate`<br>`python3 sweep.py vsam validate` | `'--exact-counts'`, `'--tables TABLES'`, `'--schema SCHEMA'`, `'--bg'`, `'-h, --help'` |
+| **-** | `sweep_reload`<br>`python3 sweep.py vsam reload-table` | `'--tables TABLES'`, `'--yes'`, `'--no-load'`, `'--skip-inventory'`, `'--s3 S3'`, `'--workers WORKERS'`, `'--lock-timeout LOCK_TIMEOUT'`, `'--tbl-col {headers,copybook}'`, `'--bg'`, `'-h, --help'` |
 | **All** | `python3 sweep.py vsam run-all` | `'--workers WORKERS'`, `'--force-truncate'`, `'--skip-apply-obj'`, `'--tbl-col {headers,copybook}'`, `'--bg'`, `'-h, --help'` |
 
 ---
@@ -348,6 +350,23 @@ View or stream execution logs.
 | `-n, --lines N` | integer | `40` | Number of lines to tail | `python3 sweep.py logs -n 100` |
 | `--track TRACK` | choice | all | Filter logs to specific track (`oracle` or `vsam`) | `python3 sweep.py logs --track oracle -f` |
 | `--file FILE` | string | latest active | Specific log file path to view | `python3 sweep.py logs --file oracle/logs/job.log -f` |
+
+---
+
+### `python3 sweep.py oracle reload-table` / `python3 sweep.py vsam reload-table`
+Truncates tables, deletes their `sweep_ctl.load_log` and `sweep_ctl.load_rejects` rows and loads the newest snapshot. Script: `sweep_reload.py`.
+
+| Flag | Type | Default | Description | Example |
+| :--- | :--- | :--- | :--- | :--- |
+| `--tables TABLES` | string | required | Oracle: `schema.table`, or `table` = in every schema that has it. VSAM: the table name without a schema; it is always cleared in all schemas | `--tables bss01001.brokeraccount` |
+| `--yes` | flag | false | Do it. Without it the command only shows what it would clear and load | `--yes` |
+| `--no-load` | flag | false | Only clear the tables and their control entries | `--yes --no-load` |
+| `--skip-inventory` | flag | false | Use the existing Step 02 file list instead of refreshing it; a file with a new name is then not found | `--skip-inventory` |
+| `--s3 S3` | string | S3 bucket variable of the track | Prefix passed to the inventory | `--s3 s3://my-bucket/prefix/` |
+| `--tbl-col MODE` | choice | `VSAM_TBL_COL` | VSAM only, passed to the inventory: `headers` or `copybook` | `--tbl-col copybook` |
+| `--workers WORKERS` | integer | `ORACLE_WORKERS` | Parallel workers of the load | `--workers 8` |
+| `--lock-timeout` | string | `30s` | Give up, changing nothing, when the tables cannot be locked in this time | `--lock-timeout 2min` |
+| `--bg` | flag | false | Run as detached background daemon | `--yes --bg` |
 
 ---
 

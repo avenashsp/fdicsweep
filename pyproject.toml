@@ -27,7 +27,7 @@ sweep = "sweep:main"
 #   pip install -e .
 py-modules = [
     "sweep", "sweep_bg", "sweep_common", "sweep_dashboard", "sweep_format",
-    "sweep_jobs", "sweep_metrics", "sweep_platform", "sweep_streaming",
+    "sweep_jobs", "sweep_loadpipe", "sweep_metrics", "sweep_platform", "sweep_reload", "sweep_s3meta", "sweep_streaming",
 ]
 packages = ["oracle", "vsam"]
 

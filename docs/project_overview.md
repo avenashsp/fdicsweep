@@ -70,6 +70,7 @@ VSAM files always have a header row, but its names and column order differ from 
 - **Both tracks work the same way:** each file is loaded in **one transaction** through temp staging tables - bulk `\copy` into an all-text temp table, set-based validation in SQL (`pg_input_is_valid`, NOT NULL, CHECK, FK, key rules), upsert, row-count check (`read = inserted + updated + unchanged + rejected + duplicates`), `load_rejects` and `load_log` rows, `COMMIT`. A truncated or corrupt stream, a count mismatch or any error rolls the whole file back and leaves no rows behind.
 - **Big keyed Oracle files load in committed batches** (`SWEEP_DELTA_BATCH_ROWS`): `--plain-insert` inserts each batch sorted and probes only the rows that clash, `--skip-batches` / `--stop-after-batches` load a range of batches (a failed batch leaves the earlier ones committed; the rerun is idempotent).
 - **Rejected rows can be loaded again without the S3 file:** `oracle load-data --rejects-only` rebuilds them from `sweep_ctl.load_rejects`, runs the normal checks, and **removes the rows that load** from `load_rejects` (rows that fail again stay with the new reason; a row whose key exists is skipped unless `--overwrite-existing`).
+- **A table can be reloaded from scratch:** `oracle|vsam reload-table --tables ... --yes` refreshes the file list, checks that the new file exists, then truncates the table, deletes its `load_log` / `load_rejects` rows and loads the newest snapshot (preview without `--yes`).
 - **`sweep.env` controls the migration:** every mode, timeout and flag default is a variable in the file (priority: command-line flag > shell > `sweep.env` > built-in default); `python3 sweep.py check` shows the value in force of each.
 - **Bad rows are reported, not fatal:** they are stored in `sweep_ctl.load_rejects` and shown in the `Reject_Summary` / `Rejected_Rows` sheets. The default (`--max-rejects 0`) never fails a file for rejected rows; `--max-rejects N` fails a file that reaches N.
 - **Upserts update only rows that differ:** `ON CONFLICT (key) DO UPDATE ... WHERE (target) IS DISTINCT FROM (file)`; identical rows are counted as `unchanged` and not touched.
@@ -109,6 +110,7 @@ fdicsweep/
 ├── sweep_platform.py            # ALL OS-specific code: process groups, PID checks, file locks, atomic writes
 ├── sweep_loadpipe.py            # Shared by both Step 06 loaders: reject table, upsert SQL, table metadata, output markers
 ├── sweep_s3meta.py              # S3 LastModified / ETag / size: capture, HEAD, 'already loaded' comparison
+├── sweep_reload.py              # `oracle|vsam reload-table`: truncate, forget the loads, load the newest snapshot
 ├── sweep_streaming.py           # Safe S3 -> stdout helpers (argument lists, shlex quoting, stderr/exit checks)
 ├── sweep_stream.sh              # Zero-disk S3-to-PostgreSQL streaming Unix pipe
 ├── sweep_bg.py                  # Facade + background supervisor entry point (`_runner`)

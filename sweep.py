@@ -389,6 +389,17 @@ def pipeline_or_bg(job_name, label, commands, bg_command, run_in_bg):
         sys.exit(code)
 
 
+def run_reload_table(track, args):
+    """`oracle|vsam reload-table` (see sweep_reload.py)."""
+    c = [sys.executable, "-m", "sweep_reload", "--track", track, "--tables", args.tables, "--workers", str(args.workers),
+         "--lock-timeout", args.lock_timeout]
+    for flag in ("yes", "no_load", "skip_inventory"):
+        if getattr(args, flag): c.append("--" + flag.replace("_", "-"))
+    if args.s3: c.extend(["--s3", args.s3])
+    if getattr(args, "tbl_col", None): c.extend(["--tbl-col", args.tbl_col])
+    run_or_bg(f"{track}_reload_table", c, args.bg)
+
+
 # -----------------------------------------------------------------------------
 # Oracle Track Command Handlers
 # -----------------------------------------------------------------------------
@@ -396,10 +407,13 @@ def handle_oracle(args):
     cmd = args.oracle_cmd
     if not cmd:
         print("Usage: python3 sweep.py oracle <command> [options]")
-        print("Commands: extract, inventory, gate, gen-ddl, apply-ddl, load-data, load-obj, validate, run-all")
+        print("Commands: extract, inventory, gate, gen-ddl, apply-ddl, load-data, load-obj, validate, reload-table, run-all")
         sys.exit(0)
 
-    if cmd == "extract":
+    if cmd == "reload-table":
+        run_reload_table("oracle", args)
+
+    elif cmd == "extract":
         c = step("oracle", "oracle_01_extract_mtd")
         if getattr(args, "file", None): c.extend(["--file", args.file])
         if getattr(args, "owners", None): c.extend(["--owners", args.owners])
@@ -487,11 +501,14 @@ def handle_vsam(args):
     cmd = args.vsam_cmd
     if not cmd:
         print("Usage: python3 sweep.py vsam <command> [options]")
-        print("Commands: extract, inventory, type-gate, gen-ddl, apply-ddl, apply-obj, load-data, validate, run-all")
+        print("Commands: extract, inventory, type-gate, gen-ddl, apply-ddl, apply-obj, load-data, validate, reload-table, run-all")
         sys.exit(0)
 
+    if cmd == "reload-table":
+        run_reload_table("vsam", args)
+
     # Step 01: Extract copybook metadata
-    if cmd in ("extract", "extract-copybooks"):
+    elif cmd in ("extract", "extract-copybooks"):
         c = step("vsam", "vsam_01_extract_copybooks")
         run_or_bg("vsam_01_extract_copybooks", c, getattr(args, "bg", False))
 
@@ -713,6 +730,16 @@ def main():
     o_val.add_argument("--file", help="Specific master Oracle SQL dump file path")
     o_val.add_argument("--bg", action="store_true", help="Run in background")
 
+    o_rel = o_sub.add_parser("reload-table", help="Truncate a table, delete its sweep_ctl entries and load the newest snapshot (preview without --yes)")
+    o_rel.add_argument("--tables", required=True, help="Comma-separated tables: schema.table, or table = in every schema that has it")
+    o_rel.add_argument("--yes", action="store_true", help="Do it; without this flag the command only shows what it would clear and load")
+    o_rel.add_argument("--no-load", action="store_true", help="Only clear the tables and their control entries, do not load")
+    o_rel.add_argument("--skip-inventory", action="store_true", help="Use the existing Step 02 file list instead of refreshing it (a file with a new name is then not found)")
+    o_rel.add_argument("--s3", help="S3 URI prefix passed to the inventory")
+    o_rel.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel workers of the load")
+    o_rel.add_argument("--lock-timeout", default="30s", help="Give up when the tables cannot be locked in this time (default 30s)")
+    o_rel.add_argument("--bg", action="store_true", help="Run in background")
+
     o_run_all = o_sub.add_parser("run-all", help="Execute complete Oracle pipeline end-to-end")
     o_run_all.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel workers")
     o_run_all.add_argument("--bg", action="store_true", help="Run full Oracle pipeline in background daemon")
@@ -773,6 +800,17 @@ def main():
     v_val.add_argument("--tables", help="Comma-separated tables")
     v_val.add_argument("--schema", help="Validate only this schema")
     v_val.add_argument("--bg", action="store_true", help="Run in background")
+
+    v_rel = v_sub.add_parser("reload-table", help="Truncate a table, delete its sweep_ctl entries and load the newest snapshot (preview without --yes)")
+    v_rel.add_argument("--tables", required=True, help="Comma-separated tables: the table name without a schema (it is cleared in all schemas)")
+    v_rel.add_argument("--yes", action="store_true", help="Do it; without this flag the command only shows what it would clear and load")
+    v_rel.add_argument("--no-load", action="store_true", help="Only clear the tables and their control entries, do not load")
+    v_rel.add_argument("--skip-inventory", action="store_true", help="Use the existing Step 02 file list instead of refreshing it (a file with a new name is then not found)")
+    v_rel.add_argument("--s3", help="S3 URI prefix passed to the inventory")
+    v_rel.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel workers of the load")
+    v_rel.add_argument("--lock-timeout", default="30s", help="Give up when the tables cannot be locked in this time (default 30s)")
+    v_rel.add_argument("--tbl-col", choices=["headers", "copybook"], help="Passed to the inventory (as in vsam inventory)")
+    v_rel.add_argument("--bg", action="store_true", help="Run in background")
 
     v_runall = v_sub.add_parser("run-all", help="Execute complete VSAM 8-step pipeline end-to-end")
     v_runall.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel workers")

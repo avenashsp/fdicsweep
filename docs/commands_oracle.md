@@ -375,6 +375,32 @@ python3 sweep.py oracle load-data --min-size-mb 100 --max-size-mb 1000 --workers
 python3 sweep.py oracle load-data --min-size-mb 1000 --workers 2 --bg
 ```
 
+### Truncate a table and load a new snapshot (`reload-table`)
+
+```bash
+# Preview: tables, control entries, files to load, anything that blocks it (no table is changed)
+python3 sweep.py oracle reload-table --tables bss01001.brokeraccount
+
+# Truncate, delete the sweep_ctl entries, load the newest snapshot
+python3 sweep.py oracle reload-table --tables bss01001.brokeraccount --yes
+
+# Only clear, load later
+python3 sweep.py oracle reload-table --tables bss01001.brokeraccount --yes --no-load
+```
+
+1. **Refresh** the Step 02 file list for all tables (the load reads that list, not S3, so a new file name is unknown without it).
+2. **Check** that every table has a file and that the file can be read. If not, it stops and nothing is changed.
+3. **Clear** in one transaction: `TRUNCATE`, delete the table's `load_log` and `load_rejects` rows, write one `CLEARED` row to `sweep_ctl.load_audit`.
+4. **Load** with the normal load step.
+
+* **Not reversible:** once the tables are cleared, a failed load leaves them empty or partly loaded. The log then shows the command that loads them again.
+* **Foreign keys:** PostgreSQL refuses to truncate a table that another table references, even an empty one. The command stops and names the child tables; name parent and children together in `--tables` to clear them all.
+* **Running loads:** it refuses to clear while other SWEEP work runs in the database.
+* **All files of the table are loaded.** Oracle has no "newest version only" rule: if an old snapshot is still in the S3 folder next to the new one, both load. Move the old file out first; the preview lists the files.
+* The load runs with `--plain-insert`, because the table is empty.
+
+---
+
 ### Delta mode (v5.8.8) - big files with repeated keys
 
 Without `--fast-bulk` a load is an upsert load. A big file (compressed size >= `--chunk-min-mb`, chunked) whose table has a primary / unique key is loaded in **committed batches** instead of one transaction: every valid row is staged once in `sweep_stage._all_<token>`, the key range is cut into batches of `SWEEP_DELTA_BATCH_ROWS` rows (default 5,000,000, `0` = off), and each batch keeps the **last version of every key** (the last line wins), checks alternate keys and upserts in its own transaction. Alternate-key duplicates **inside a batch** follow last-row-wins; a row whose alternate key is already used by a different row of the table - also one committed by an earlier batch of the same file - is rejected `ALT_KEY_CONFLICT` (use `SWEEP_DELTA_BATCH_ROWS=0` for the exact single-transaction result). After each batch the log shows the progress and an estimate of the time left. The log shows `batch N/M committed - ...` lines. A failed batch leaves the earlier ones committed and the file unmarked - load it again (idempotent). `--fast-bulk` and small / keyless files are not affected. **`--plain-insert`** (5.92, clash handling since 5.93): each batch first inserts its rows, sorted by partition key and primary key, with `ON CONFLICT DO NOTHING` (no probe, no rollback); only the rows that clash (and rows with a NULL key column) are then probed + upserted in the same transaction. **`--skip-batches N`** (5.92) skips the first N batches that an earlier run already committed and **`--stop-after-batches N`** (5.95) loads only up to batch N (their rows count as `skipped`; both apply to every batched file of the run, so use them with `--filename`; together they load a range of batches). The log names how each batch loaded (`plain insert, X rows left for probe + upsert`), warns `PARTIAL LOAD` when `--stop-after-batches` ended the run early, and prints the batches by mode at the end of the file. Details: `CHANGELOG_v5.96.md`.
